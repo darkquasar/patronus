@@ -2,6 +2,8 @@ package provision
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"strings"
 	"testing"
@@ -9,11 +11,17 @@ import (
 	"github.com/darkquasar/patronus/internal/manifest"
 )
 
+// digestOf is the recorded digest of invented bytes (ADR-0002).
+func digestOf(data []byte) string {
+	sum := sha256.Sum256(data)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
 // TestFilePathIsDestinationRelative: adapters return destination-relative,
 // normalised paths only; anything that could escape or alias the destination
 // is rejected before the applier sees it.
 func TestFilePathIsDestinationRelative(t *testing.T) {
-	good := File{Path: "bin/engram-fixture", SHA256: "sha256:" + strings.Repeat("ab", 32), Executable: true, Data: []byte("#!/bin/sh\n")}
+	good := File{Path: "bin/engram-fixture", SHA256: digestOf([]byte("#!/bin/sh\n")), Executable: true, Data: []byte("#!/bin/sh\n")}
 	if err := good.Validate(); err != nil {
 		t.Fatalf("valid file rejected: %v", err)
 	}
@@ -35,7 +43,7 @@ func TestFilePathIsDestinationRelative(t *testing.T) {
 // complete verified set; duplicate or case-colliding members are rejected.
 func TestAcquiredRejectsDuplicateAndCollidingPaths(t *testing.T) {
 	file := func(p string) File {
-		return File{Path: p, SHA256: "sha256:" + strings.Repeat("cd", 32), Data: []byte("x")}
+		return File{Path: p, SHA256: digestOf([]byte("x")), Data: []byte("x")}
 	}
 	ok := Acquired{Files: []File{file("a"), file("dir/b")}, Observation: Observation{Origin: manifest.OriginGithub, Reference: "fixture-org/x@v1"}}
 	if err := ok.Validate(); err != nil {
@@ -49,7 +57,7 @@ func TestAcquiredRejectsDuplicateAndCollidingPaths(t *testing.T) {
 	if err := collide.Validate(); err == nil || !strings.Contains(err.Error(), "readme") {
 		t.Fatalf("case-colliding paths accepted: %v", err)
 	}
-	delegated := Acquired{Files: []File{file("a")}, Observation: Observation{Origin: manifest.OriginBrew, Reference: "engram-fixture", Version: "1.0.0", Commands: []Command{{Name: "engram-fixture", Path: "/opt/homebrew/bin/engram-fixture"}}}}
+	delegated := Acquired{Files: []File{file("a")}, Observation: Observation{Origin: manifest.OriginBrew, Reference: "engram-fixture", Version: "1.0.0", Executed: []string{"brew", "install", "engram-fixture"}, Commands: []Command{{Name: "engram-fixture", Path: "/opt/homebrew/bin/engram-fixture"}}}}
 	if err := delegated.Validate(); err == nil || !strings.Contains(err.Error(), "brew") {
 		t.Fatalf("delegated origin returning files accepted: %v", err)
 	}
@@ -57,7 +65,7 @@ func TestAcquiredRejectsDuplicateAndCollidingPaths(t *testing.T) {
 	if err := unknown.Validate(); err == nil || !strings.Contains(err.Error(), "cargo") {
 		t.Fatalf("unknown origin accepted: %v", err)
 	}
-	dupCommand := Acquired{Observation: Observation{Origin: manifest.OriginNpm, Reference: "@fixture/cli", Version: "2.0.0", Commands: []Command{{Name: "fixture-cli", Path: "/x/fixture-cli"}, {Name: "fixture-cli", Path: "/y/fixture-cli"}}}}
+	dupCommand := Acquired{Observation: Observation{Origin: manifest.OriginNpm, Reference: "@fixture/cli", Version: "2.0.0", Executed: []string{"npm", "install", "-g", "@fixture/cli@2.0.0"}, Commands: []Command{{Name: "fixture-cli", Path: "/x/fixture-cli"}, {Name: "fixture-cli", Path: "/y/fixture-cli"}}}}
 	if err := dupCommand.Validate(); err == nil || !strings.Contains(err.Error(), "fixture-cli") {
 		t.Fatalf("duplicate command export accepted: %v", err)
 	}
@@ -148,5 +156,82 @@ func TestObtainerSeamCarriesConsentAsCheckedInput(t *testing.T) {
 	}
 	if o.(*fakeObtainer).got.ManagerConsent || o.(*fakeObtainer).got.Selection.Overridden[0].Owner != "artifact fixture-hook" {
 		t.Fatalf("request altered in transit: %+v", o.(*fakeObtainer).got)
+	}
+}
+
+// TestVerifiedFileDigestMatchesData (finding 28): a File is verified only when
+// its recorded digest is the digest of its bytes, and an acquisition carries
+// the applicable observation fields (reference, version and argv for a
+// delegated manager; at least one verified file for a placed origin).
+func TestVerifiedFileDigestMatchesData(t *testing.T) {
+	data := []byte("#!/bin/sh\necho fixture\n")
+	good := File{Path: "bin/engram-fixture", SHA256: digestOf(data), Executable: true, Data: data}
+	if err := good.Validate(); err != nil {
+		t.Fatalf("verified file rejected: %v", err)
+	}
+	wrong := good
+	wrong.SHA256 = "sha256:" + strings.Repeat("ab", 32)
+	if err := wrong.Validate(); err == nil || !strings.Contains(err.Error(), "bin/engram-fixture") {
+		t.Fatalf("file whose digest is unrelated to its bytes accepted: %v", err)
+	}
+	placedEmpty := Acquired{Observation: Observation{Origin: manifest.OriginGithub, Reference: "fixture-org/x@v1"}}
+	if err := placedEmpty.Validate(); err == nil || !strings.Contains(err.Error(), "github") {
+		t.Fatalf("placed acquisition without files accepted: %v", err)
+	}
+	full := Observation{Origin: manifest.OriginBrew, Reference: "fixture-cli", Version: "2.0.1", Executed: []string{"brew", "install", "fixture-cli"}, Commands: []Command{{Name: "fixture-cli", Path: "/opt/homebrew/bin/fixture-cli"}}}
+	if err := (Acquired{Observation: full}).Validate(); err != nil {
+		t.Fatalf("complete delegated observation rejected: %v", err)
+	}
+	for name, edit := range map[string]func(*Observation){
+		"origin-only":      func(o *Observation) { *o = Observation{Origin: manifest.OriginBrew} },
+		"missing-version":  func(o *Observation) { o.Version = "" },
+		"missing-argv":     func(o *Observation) { o.Executed = nil },
+		"empty-argument":   func(o *Observation) { o.Executed = []string{"brew", ""} },
+		"relative-command": func(o *Observation) { o.Commands[0].Path = "bin/fixture-cli" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := full
+			o.Commands = append([]Command(nil), full.Commands...)
+			edit(&o)
+			if err := (Acquired{Observation: o}).Validate(); err == nil || !strings.Contains(err.Error(), "brew") {
+				t.Fatalf("incomplete delegated observation accepted: %v", err)
+			}
+		})
+	}
+}
+
+// TestInventoryPathsSharePortableRules (finding 24): acquisition inventories
+// follow the shared component-based rules: no file beneath another file, no
+// case-only duplicates, no Windows-reserved or unportable component, while a
+// legal basename such as tool..old is accepted.
+func TestInventoryPathsSharePortableRules(t *testing.T) {
+	file := func(p string) File {
+		data := []byte("x " + p)
+		return File{Path: p, SHA256: digestOf(data), Data: data}
+	}
+	obs := Observation{Origin: manifest.OriginGithub, Reference: "fixture-org/x@v1"}
+	if err := (Acquired{Files: []File{file("tool..old"), file("dir/a"), file("dir/b.txt")}, Observation: obs}).Validate(); err != nil {
+		t.Fatalf("legal inventory rejected: %v", err)
+	}
+	for name, paths := range map[string][]string{
+		"file-under-file":       {"a", "a/b"},
+		"case-only-directories": {"Dir/a", "dir/b"},
+		"reserved-basename":     {"bin/aux"},
+		"reserved-with-suffix":  {"bin/con.txt"},
+		"trailing-dot":          {"tool."},
+		"trailing-space":        {"tool "},
+		"angle-bracket":         {"a<b"},
+		"colon":                 {"c:tool"},
+		"control-character":     {"a\x01b"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var files []File
+			for _, p := range paths {
+				files = append(files, file(p))
+			}
+			if err := (Acquired{Files: files, Observation: obs}).Validate(); err == nil {
+				t.Fatalf("unportable inventory %v accepted", paths)
+			}
+		})
 	}
 }

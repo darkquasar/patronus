@@ -24,8 +24,24 @@ func TestPinSetValidateShape(t *testing.T) {
 		"duplicate-platform":  {func(s *PinSet) { s.Pins[1].Platform = s.Pins[0].Platform }, "duplicate"},
 		"partial-attestation": {func(s *PinSet) { s.Pins[1].Attestation.Workflow = "" }, "workflow"},
 		"declared-but-absent": {func(s *PinSet) { s.Pins[0].Attestation = nil; s.Attestations.Declared = true }, "attestation locator"},
-		"no-pins":             {func(s *PinSet) { s.Pins = nil }, "no pins"},
-		"wrong-encoding":      {func(s *PinSet) { s.Encoding = 0 }, "encoding"},
+		// Finding 3: every applicable locator binds the declared publisher identity.
+		"locator-other-repository":    {func(s *PinSet) { s.Pins[1].Attestation.Repository = "other-org/other" }, "other-org/other"},
+		"locator-other-workflow":      {func(s *PinSet) { s.Pins[0].Attestation.Workflow = ".github/workflows/other.yml" }, "other.yml"},
+		"declared-without-identity":   {func(s *PinSet) { s.Attestations.Repository = "" }, "repository"},
+		"locator-without-declaration": {func(s *PinSet) { s.Attestations = nil }, "declare"},
+		// Finding 25: provenance is validated by origin, the retrieval date parses,
+		// and a github pin records the tag or commit it was resolved at.
+		"github-pin-without-ref":     {func(s *PinSet) { s.Pins[0].Provenance.Ref = "" }, "ref"},
+		"github-catalog-method":      {func(s *PinSet) { s.Pins[0].Provenance.Method = MethodCatalog }, "catalog"},
+		"unparseable-retrieval-date": {func(s *PinSet) { s.Pins[0].Provenance.Retrieved = "yesterday" }, "yesterday"},
+		"patronus-checksums-method": {func(s *PinSet) {
+			s.Origin = "patronus"
+			s.Identity = "fixture-kit@1.0.0"
+			s.Attestations = nil
+			s.Pins = []Pin{{URL: "https://fixture.invalid/kits/fixture-kit-1.0.0.tar.gz", SHA256: "sha256:" + strings.Repeat("ab", 32), Provenance: Provenance{Method: MethodChecksums, Retrieved: "2026-11-20"}}}
+		}, "catalog"},
+		"no-pins":        {func(s *PinSet) { s.Pins = nil }, "no pins"},
+		"wrong-encoding": {func(s *PinSet) { s.Encoding = 0 }, "encoding"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -36,5 +52,14 @@ func TestPinSetValidateShape(t *testing.T) {
 				t.Fatalf("error %v does not name %q", err, tc.want)
 			}
 		})
+	}
+	timestamped := fixtureSet()
+	timestamped.Pins[0].Provenance.Retrieved = "2026-11-20T10:00:00Z"
+	if err := timestamped.Validate(); err != nil {
+		t.Fatalf("RFC3339 retrieval timestamp rejected: %v", err)
+	}
+	catalog := PinSet{Encoding: EncodingVersion, Origin: "patronus", Identity: "fixture-kit@1.0.0", Platforms: []string{"darwin/arm64"}, Pins: []Pin{{URL: "https://fixture.invalid/kits/fixture-kit-1.0.0.tar.gz", SHA256: "sha256:" + strings.Repeat("ab", 32), Provenance: Provenance{Method: MethodCatalog, Retrieved: "2026-11-20"}}}}
+	if err := catalog.Validate(); err != nil {
+		t.Fatalf("patronus catalog pin rejected: %v", err)
 	}
 }

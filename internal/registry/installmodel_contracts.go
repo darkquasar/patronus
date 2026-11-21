@@ -25,15 +25,53 @@ type IndexPackage struct {
 	Manifest *manifest.Package `json:"manifest"`
 }
 
-// IndexV3 is the schema-3 discovery index: artifacts, packages, profiles and
-// plugins. There is no recipes section.
+// IndexInstallModelArtifact is a schema-3 artifact entry: the install-model
+// artifact manifest (mcp declaration, needs, suggests) plus its tarball.
+type IndexInstallModelArtifact struct {
+	Manifest *manifest.InstallModelArtifact `json:"manifest"`
+	Tarball  Tarball                        `json:"tarball"`
+}
+
+// IndexInstallModelProfile is a schema-3 profile entry whose layers carry
+// structured selections.
+type IndexInstallModelProfile struct {
+	Manifest *manifest.InstallModelProfile `json:"manifest"`
+}
+
+// IndexV3 is the schema-3 discovery index: install-model artifacts, packages,
+// install-model profiles and plugins. There is no recipes section.
 type IndexV3 struct {
-	SchemaVersion int             `json:"schemaVersion"`
-	Generated     string          `json:"generated"`
-	Artifacts     []IndexArtifact `json:"artifacts"`
-	Packages      []IndexPackage  `json:"packages"`
-	Profiles      []IndexProfile  `json:"profiles"`
-	Plugins       []IndexPlugin   `json:"plugins"`
+	SchemaVersion int                         `json:"schemaVersion"`
+	Generated     string                      `json:"generated"`
+	Artifacts     []IndexInstallModelArtifact `json:"artifacts"`
+	Packages      []IndexPackage              `json:"packages"`
+	Profiles      []IndexInstallModelProfile  `json:"profiles"`
+	Plugins       []IndexPlugin               `json:"plugins"`
+}
+
+// InstallModelArtifactEntry wraps an install-model artifact with its source.
+type InstallModelArtifactEntry struct {
+	Manifest *manifest.InstallModelArtifact `json:"manifest"`
+	Source   Source                         `json:"source"`
+}
+
+// InstallModelProfileEntry wraps an install-model profile with its source.
+type InstallModelProfileEntry struct {
+	Manifest *manifest.InstallModelProfile `json:"manifest"`
+	Source   Source                        `json:"source"`
+}
+
+// InstallModelCatalog is the standalone catalogue produced from a schema-3
+// index. Catalog lacks slots for the install-model artifact and profile
+// shapes, so they live here additively beside the embedded legacy slots:
+// Artifacts and Profiles (outer) hold the install-model families without
+// loss, Packages and Plugins come from the embedded Catalog, and the embedded
+// Artifacts/Profiles/Recipes stay empty. J decides how dispatch reaches
+// these slots; T4 loads them.
+type InstallModelCatalog struct {
+	Catalog
+	Artifacts []InstallModelArtifactEntry `json:"artifacts"`
+	Profiles  []InstallModelProfileEntry  `json:"profiles"`
 }
 
 // LegacyIndexError reports a schema-1/2 index: a stale remote cache that
@@ -49,12 +87,13 @@ func (e *LegacyIndexError) Error() string {
 }
 
 // DecodeIndexV3 parses a schema-3 index. The schema is checked before any
-// family decoding, a legacy recipes section is refused as mixed vocabulary,
-// every package manifest is validated and names are unique across families.
+// family decoding, a recipes key is refused whenever present (the hard cut
+// has no such section, whatever its value), every section's entries are
+// present and validated by their family's validator (published packages
+// carry their pins), and names are unique across families.
 func DecodeIndexV3(data []byte) (*IndexV3, error) {
 	var probe struct {
-		SchemaVersion int             `json:"schemaVersion"`
-		Recipes       json.RawMessage `json:"recipes"`
+		SchemaVersion int `json:"schemaVersion"`
 	}
 	if err := json.Unmarshal(data, &probe); err != nil {
 		return nil, fmt.Errorf("registry: parse index: %w", err)
@@ -65,8 +104,12 @@ func DecodeIndexV3(data []byte) (*IndexV3, error) {
 	case probe.SchemaVersion > InstallModelIndexSchemaVersion:
 		return nil, fmt.Errorf("registry: index schema v%d is newer than this binary supports (v%d); upgrade patronus", probe.SchemaVersion, InstallModelIndexSchemaVersion)
 	}
-	if len(probe.Recipes) > 0 && string(probe.Recipes) != "null" && string(probe.Recipes) != "[]" {
-		return nil, fmt.Errorf("registry: schema 3 index carries a legacy recipes section; the catalogue mixes vocabularies")
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal(data, &keys); err != nil {
+		return nil, fmt.Errorf("registry: parse index: %w", err)
+	}
+	if _, present := keys["recipes"]; present {
+		return nil, fmt.Errorf("registry: schema 3 index carries a recipes key; the install model has no recipe family (the catalogue mixes vocabularies)")
 	}
 	var ix IndexV3
 	if err := json.Unmarshal(data, &ix); err != nil {
@@ -77,6 +120,9 @@ func DecodeIndexV3(data []byte) (*IndexV3, error) {
 		if a.Manifest == nil {
 			return nil, fmt.Errorf("registry: missing artifact manifest")
 		}
+		if err := a.Manifest.Validate(); err != nil {
+			return nil, fmt.Errorf("registry: artifact %q: %w", a.Manifest.Name, err)
+		}
 		artifacts = append(artifacts, a.Manifest.Name)
 	}
 	packages := make([]string, 0, len(ix.Packages))
@@ -84,10 +130,31 @@ func DecodeIndexV3(data []byte) (*IndexV3, error) {
 		if p.Manifest == nil {
 			return nil, fmt.Errorf("registry: missing package manifest")
 		}
-		if err := p.Manifest.Validate(); err != nil {
+		if err := p.Manifest.ValidatePublished(); err != nil {
 			return nil, fmt.Errorf("registry: package %q: %w", p.Manifest.Name, err)
 		}
 		packages = append(packages, p.Manifest.Name)
+	}
+	for _, p := range ix.Profiles {
+		if p.Manifest == nil {
+			return nil, fmt.Errorf("registry: missing profile manifest")
+		}
+		if err := p.Manifest.Validate(); err != nil {
+			return nil, fmt.Errorf("registry: %w", err)
+		}
+	}
+	for _, p := range ix.Plugins {
+		if p.Manifest == nil {
+			return nil, fmt.Errorf("registry: missing plugin manifest")
+		}
+		switch {
+		case p.Manifest.Family != manifest.FamilyPlugin:
+			return nil, fmt.Errorf("registry: plugin %q: expected family %q, got %q", p.Manifest.Name, manifest.FamilyPlugin, p.Manifest.Family)
+		case p.Manifest.Name == "":
+			return nil, fmt.Errorf("registry: plugin without a name")
+		case p.Manifest.Version == "":
+			return nil, fmt.Errorf("registry: plugin %q: missing version", p.Manifest.Name)
+		}
 	}
 	if err := manifest.ValidateUniqueNames(artifacts, packages); err != nil {
 		return nil, fmt.Errorf("registry: %w", err)
@@ -105,11 +172,13 @@ func (ix *IndexV3) Marshal() ([]byte, error) {
 	return append(out, '\n'), nil
 }
 
-// ToCatalog converts the index into the Catalog shape, filling Packages.
-func (ix *IndexV3) ToCatalog() *Catalog {
-	cat := &Catalog{}
+// ToCatalog converts the index into the standalone install-model catalogue
+// without loss: every artifact keeps its mcp/needs/suggests fields and every
+// profile its structured selections.
+func (ix *IndexV3) ToCatalog() *InstallModelCatalog {
+	cat := &InstallModelCatalog{}
 	for _, a := range ix.Artifacts {
-		cat.Artifacts = append(cat.Artifacts, ArtifactEntry{
+		cat.Artifacts = append(cat.Artifacts, InstallModelArtifactEntry{
 			Manifest: a.Manifest,
 			Source:   Source{TarballURL: a.Tarball.URL, SHA256: a.Tarball.SHA256},
 		})
@@ -118,7 +187,7 @@ func (ix *IndexV3) ToCatalog() *Catalog {
 		cat.Packages = append(cat.Packages, PackageEntry{Manifest: p.Manifest})
 	}
 	for _, p := range ix.Profiles {
-		cat.Profiles = append(cat.Profiles, ProfileEntry{Manifest: p.Manifest})
+		cat.Profiles = append(cat.Profiles, InstallModelProfileEntry{Manifest: p.Manifest})
 	}
 	for _, p := range ix.Plugins {
 		cat.Plugins = append(cat.Plugins, PluginEntry{Manifest: p.Manifest})

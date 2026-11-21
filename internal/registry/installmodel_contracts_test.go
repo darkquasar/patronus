@@ -22,6 +22,7 @@ from:
   npm:
     reference: "@fixture/cli"
     version: 2.0.0
+platforms: [linux, darwin, windows]
 commands:
   - name: fixture-cli
 `))
@@ -70,13 +71,13 @@ func TestCatalogPackagesFieldIsAdditive(t *testing.T) {
 // cache-refresh instruction; newer schemas ask for an upgrade; the legacy
 // reader still refuses schema 3.
 func TestIndexV3DecodeAndLegacyGuards(t *testing.T) {
-	art := &manifest.Artifact{Meta: manifest.Meta{APIVersion: manifest.APIVersion, Family: manifest.FamilyArtifact, Name: "fixture-skill", Version: "1.0.0", Description: "d", Role: manifest.RoleCapability}, Type: manifest.TypeSkill, Entry: "SKILL.md"}
+	art := &manifest.InstallModelArtifact{Artifact: manifest.Artifact{Meta: manifest.Meta{APIVersion: manifest.APIVersion, Family: manifest.FamilyArtifact, Name: "fixture-skill", Version: "1.0.0", Description: "d", Role: manifest.RoleCapability}, Type: manifest.TypeSkill, Entry: "SKILL.md", Targets: []string{"claude"}}}
 	ix := IndexV3{
 		SchemaVersion: InstallModelIndexSchemaVersion,
 		Generated:     "2026-11-20T00:00:00Z",
-		Artifacts:     []IndexArtifact{{Manifest: art, Tarball: Tarball{URL: "https://fixture.invalid/fixture-skill-1.0.0.tar.gz", SHA256: "sha256:" + strings.Repeat("ab", 32)}}},
+		Artifacts:     []IndexInstallModelArtifact{{Manifest: art, Tarball: Tarball{URL: "https://fixture.invalid/fixture-skill-1.0.0.tar.gz", SHA256: "sha256:" + strings.Repeat("ab", 32)}}},
 		Packages:      []IndexPackage{{Manifest: fixturePackage()}},
-		Profiles:      []IndexProfile{{Manifest: &manifest.Profile{Meta: manifest.Meta{APIVersion: manifest.APIVersion, Family: manifest.FamilyProfile, Name: "fixture-profile", Version: "1.0.0"}}}},
+		Profiles:      []IndexInstallModelProfile{{Manifest: &manifest.InstallModelProfile{Meta: manifest.Meta{APIVersion: manifest.APIVersion, Family: manifest.FamilyProfile, Name: "fixture-profile", Version: "1.0.0"}}}},
 		Plugins:       []IndexPlugin{{Manifest: &manifest.Plugin{Meta: manifest.Meta{APIVersion: manifest.APIVersion, Family: manifest.FamilyPlugin, Name: "fixture-plugin", Version: "1.0.0"}}}},
 	}
 	data, err := ix.Marshal()

@@ -76,16 +76,21 @@ func fixturePins(t *testing.T) pins.PinSet {
 	return set
 }
 
-// withPins appends a generated pin block to the github origin, the way the
-// authoring resolver writes it.
-func withPins(t *testing.T, src string, set pins.PinSet) string {
+// indentPins renders a generated pin block at origin-field indentation, the
+// way the authoring resolver writes it.
+func indentPins(t *testing.T, set pins.PinSet) string {
 	t.Helper()
 	block, err := yaml.Marshal(map[string]any{"pins": set})
 	if err != nil {
 		t.Fatal(err)
 	}
-	indented := "    " + strings.ReplaceAll(strings.TrimSuffix(string(block), "\n"), "\n", "\n    ") + "\n"
-	return mutateYAML(src, "    member: engram-fixture\n", "    member: engram-fixture\n"+indented)
+	return "    " + strings.ReplaceAll(strings.TrimSuffix(string(block), "\n"), "\n", "\n    ") + "\n"
+}
+
+// withPins appends a generated pin block to the github origin.
+func withPins(t *testing.T, src string, set pins.PinSet) string {
+	t.Helper()
+	return mutateYAML(src, "    member: engram-fixture\n", "    member: engram-fixture\n"+indentPins(t, set))
 }
 
 // TestAdvisoryAndAttestationFieldsRoundTrip: usage, external wiring, uninstall
@@ -167,6 +172,12 @@ func TestAdvisoryFieldsRejectExecutableSubstitutions(t *testing.T) {
 	uncovered.Pins = append([]pins.Pin(nil), set.Pins...)
 	uncovered.Pins[0].Platform = "windows/amd64"
 	uncovered, _ = pins.Mark(uncovered)
+	undeclared := set
+	undeclared.Attestations = &pins.AttestationDeclaration{Declared: false, Discovered: true}
+	undeclared, _ = pins.Mark(undeclared)
+	otherWorkflow := set
+	otherWorkflow.Attestations = &pins.AttestationDeclaration{Declared: true, Repository: "fixture-org/engram-fixture", Workflow: ".github/workflows/other.yml"}
+	otherWorkflow, _ = pins.Mark(otherWorkflow)
 	cases := []struct {
 		name string
 		yaml string
@@ -183,6 +194,12 @@ func TestAdvisoryFieldsRejectExecutableSubstitutions(t *testing.T) {
 		{"uninstall-undeclared-origin", mutateYAML(base, "  brew: \"brew uninstall engram-fixture\"\n", "  npm: \"npm uninstall -g engram-fixture\"\n"), "npm"},
 		{"uninstall-list", mutateYAML(base, "  brew: \"brew uninstall engram-fixture\"\n", "  brew: [brew, uninstall]\n"), "brew"},
 		{"pins-altered-digest", withPins(t, fixtureAdvisoryYAML, altered), "integrity"},
+		// Finding 3: the authored attestation policy and the marked policy agree.
+		{"pins-mark-undeclares", withPins(t, fixtureAdvisoryYAML, undeclared), "attestations"},
+		{"pins-mark-other-workflow", withPins(t, fixtureAdvisoryYAML, otherWorkflow), "release.yml"},
+		{"author-undeclares-marked-set", withPins(t, mutateYAML(fixtureAdvisoryYAML, "      declared: true\n", "      declared: false\n"), set), "attestations"},
+		{"author-drops-declaration-marked-set", withPins(t, mutateYAML(fixtureAdvisoryYAML, "    attestations:\n      declared: true\n      repository: fixture-org/engram-fixture\n      workflow: .github/workflows/release.yml\n", ""), set), "attestations"},
+		{"author-other-repository", withPins(t, mutateYAML(fixtureAdvisoryYAML, "      repository: fixture-org/engram-fixture\n", "      repository: other-org/engram-fixture\n"), set), "other-org/engram-fixture"},
 		{"pins-origin-mismatch", withPins(t, fixtureAdvisoryYAML, wrongOrigin), "patronus"},
 		{"pins-uncovered-platform", withPins(t, fixtureAdvisoryYAML, uncovered), "windows/amd64"},
 	}
@@ -202,6 +219,14 @@ func TestAdvisoryFieldsRejectExecutableSubstitutions(t *testing.T) {
 				}
 			}
 		})
+	}
+	// Finding 4: a binary-tagged scalar never decodes into a textual pin field.
+	binary := strings.Replace(base, "          member: engram-fixture\n", "          member: !!binary ZW5n/w==\n", 1)
+	if binary == base {
+		t.Fatal("pins member line not found in the generated fixture")
+	}
+	if _, err := DecodePackage([]byte(binary)); err == nil || !strings.Contains(err.Error(), "binary") {
+		t.Fatalf("binary-tagged pin member accepted: %v", err)
 	}
 	missing := set
 	missing.Integrity = ""

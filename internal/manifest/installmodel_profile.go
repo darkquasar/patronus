@@ -22,20 +22,32 @@ type Selection struct {
 // IsZero reports an absent selection (an empty memory slot).
 func (s Selection) IsZero() bool { return s == Selection{} }
 
+// FlavourTools is the closed set of harness suffixes a `name@tool` item may
+// carry. It mirrors the resolver's rule (internal/profile.splitFlavour): any
+// other trailing `@segment`, such as a sourced item's Git revision, stays part
+// of the base name.
+var FlavourTools = map[string]bool{"claude": true, "codex": true, "opencode": true, "pi": true}
+
+// SplitFlavour separates a profile item into its base name and optional
+// `@tool` flavour using the FlavourTools rule.
+func SplitFlavour(item string) (base, flavour string) {
+	i := strings.LastIndexByte(item, '@')
+	if i < 0 || !FlavourTools[item[i+1:]] {
+		return item, ""
+	}
+	return item[:i], item[i+1:]
+}
+
 // Base returns the item name without its `@tool` flavour suffix.
 func (s Selection) Base() string {
-	if i := strings.LastIndex(s.Name, "@"); i > 0 {
-		return s.Name[:i]
-	}
-	return s.Name
+	base, _ := SplitFlavour(s.Name)
+	return base
 }
 
 // Flavour returns the `@tool` suffix without the "@", or "" when unflavoured.
 func (s Selection) Flavour() string {
-	if i := strings.LastIndex(s.Name, "@"); i > 0 {
-		return s.Name[i+1:]
-	}
-	return ""
+	_, flavour := SplitFlavour(s.Name)
+	return flavour
 }
 
 func (s Selection) validate() error {
@@ -167,13 +179,35 @@ type InstallModelProfile struct {
 // Header returns the profile's shared identity header (implements Installable).
 func (p *InstallModelProfile) Header() Meta { return p.Meta }
 
+// Validate checks the profile header and every selection (the decoders
+// validate selections as they read them; this covers profiles built or
+// decoded another way, such as the discovery index).
+func (p *InstallModelProfile) Validate() error {
+	if err := validateMeta(p.Meta, FamilyProfile); err != nil {
+		return fmt.Errorf("profile %q: %w", p.Name, err)
+	}
+	if !p.Layers.Memory.IsZero() {
+		if err := p.Layers.Memory.validate(); err != nil {
+			return fmt.Errorf("profile %q: %w", p.Name, err)
+		}
+	}
+	for _, list := range p.Layers.Lists() {
+		for _, sel := range list {
+			if err := sel.validate(); err != nil {
+				return fmt.Errorf("profile %q: %w", p.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
 // DecodeInstallModelProfile parses and validates a profile from YAML bytes.
 func DecodeInstallModelProfile(data []byte) (*InstallModelProfile, error) {
 	var p InstallModelProfile
 	if err := decodeBytes(data, &p); err != nil {
 		return nil, err
 	}
-	if err := validateMeta(p.Meta, FamilyProfile); err != nil {
+	if err := p.Validate(); err != nil {
 		return nil, err
 	}
 	return &p, nil

@@ -55,6 +55,20 @@ mcp:
     - {claude: claude-code, codex: codex}
 `
 
+const fixtureHostedMcpYAML = `apiVersion: patronus/v2
+family: artifact
+type: mcp
+role: tools
+name: fixture-hosted-mcp
+version: 1.0.0
+description: invented hosted server
+targets: [claude, codex, opencode]
+requires: [package:fixture-adapter]
+mcp:
+  transport: http
+  url: https://fixture.invalid/mcp
+`
+
 // TestOldGrammarRejectsInstallModelVocabulary pins the hard-cut boundary: the
 // legacy decoders and the legacy closure validator do not understand a package
 // manifest, an mcp artifact or a family-qualified requires edge.
@@ -188,6 +202,10 @@ func TestPackageValidationRejections(t *testing.T) {
 		{"brew-missing-formula", mutateYAML(fixturePackageYAML, "    formula: engram-fixture\n", ""), "brew"},
 		{"github-release-without-assets", mutateYAML(fixturePackageYAML, "    assets:\n      linux/amd64: engram-fixture-linux-amd64.tar.gz\n      darwin/arm64: engram-fixture-darwin-arm64.tar.gz\n", ""), "github"},
 		{"github-asset-outside-platforms", mutateYAML(fixturePackageYAML, "      darwin/arm64: engram-fixture-darwin-arm64.tar.gz\n", "      windows/amd64: engram-fixture-windows-amd64.zip\n"), "windows/amd64"},
+		{"os-only-platform-missing-arch-asset", mutateYAML(fixturePackageYAML, "platforms: [linux/amd64, darwin/arm64]", "platforms: [linux, darwin/arm64]"), "linux/arm64"},
+		{"missing-platforms", mutateYAML(fixturePackageYAML, "platforms: [linux/amd64, darwin/arm64]\n", ""), "platforms"},
+		{"missing-prefer-with-three-origins", mutateYAML(fixturePackageYAML, "prefer: [github, brew, mise]\n", ""), "prefer"},
+		{"incomplete-prefer", mutateYAML(fixturePackageYAML, "prefer: [github, brew, mise]", "prefer: [github, brew]"), "mise"},
 		{"bad-platform", mutateYAML(fixturePackageYAML, "platforms: [linux/amd64, darwin/arm64]", "platforms: [linux/amd64, plan9]"), "plan9"},
 		{"tree-without-destination", mutateYAML(fixturePackageYAML, "  mode: binary\n", "  mode: tree\n"), "destination"},
 		{"unknown-placement-mode", mutateYAML(fixturePackageYAML, "  mode: binary\n", "  mode: bundle\n"), "bundle"},
@@ -230,6 +248,8 @@ from:
     version: 2.0.0
   pi:
     reference: npm:fixture-cli@2.0.0
+prefer: [npm, uv, pi]
+platforms: [linux, darwin, windows]
 commands:
   - name: fixture-cli
   - name: fixture-cli-mcp
@@ -238,8 +258,18 @@ commands:
 	if err != nil {
 		t.Fatalf("delegated-only: %v", err)
 	}
-	if p.Placement != nil || len(p.Prefer) != 0 {
-		t.Fatalf("delegated-only package gained placement/prefer: %+v", p)
+	if p.Placement != nil || strings.Join(p.Prefer, ",") != "npm,uv,pi" {
+		t.Fatalf("delegated-only package gained placement or lost its prefer order: %+v", p)
+	}
+	// Finding 12: platforms and (for several origins) prefer are required IM-10 declarations.
+	if _, err := DecodePackage([]byte(mutateYAML(delegated, "prefer: [npm, uv, pi]\n", ""))); err == nil || !strings.Contains(err.Error(), "prefer") {
+		t.Fatalf("three origins without a preference order accepted: %v", err)
+	}
+	if _, err := DecodePackage([]byte(mutateYAML(delegated, "prefer: [npm, uv, pi]\n", "prefer: [npm, uv]\n"))); err == nil || !strings.Contains(err.Error(), "pi") {
+		t.Fatalf("incomplete preference order accepted: %v", err)
+	}
+	if _, err := DecodePackage([]byte(mutateYAML(delegated, "platforms: [linux, darwin, windows]\n", ""))); err == nil || !strings.Contains(err.Error(), "platforms") {
+		t.Fatalf("package without platforms accepted: %v", err)
 	}
 	if p.DefaultCommand() != "fixture-cli" || !p.HasCommand("fixture-cli-mcp") {
 		t.Fatalf("exports = %+v", p.Commands)
@@ -285,6 +315,9 @@ suggests: [sbx]
 	if _, err := DecodePackage([]byte(mutateYAML(kit, "  mode: tree\n  destination: ~/.patronus/kits/fixture-kit\n", "  mode: binary\n"))); err == nil {
 		t.Fatal("patronus origin accepted binary placement")
 	}
+	if _, err := DecodePackage([]byte(mutateYAML(kit, "platforms: [darwin/arm64]\n", "platforms: [darwin/arm64]\nprefer: [patronus]\n"))); err != nil {
+		t.Fatalf("single-origin prefer equal to the origin rejected: %v", err)
+	}
 	defaulted, err := DecodePackage([]byte(mutateYAML(kit, "  mode: tree\n", "")))
 	if err != nil {
 		t.Fatalf("patronus origin with a destination but no mode should default to tree: %v", err)
@@ -297,6 +330,19 @@ suggests: [sbx]
 	}
 	if _, err := DecodePackage([]byte(mutateYAML(kit, "    path: bin/fixture-kit\n", "    path: ../escape\n"))); err == nil {
 		t.Fatal("tree export accepted an escaping path")
+	}
+	// Finding 24: tree exports follow the shared portable path rules.
+	for _, bad := range []string{"C:/tool", "bin/nul", "bin/tool.", "bin/a<b"} {
+		if _, err := DecodePackage([]byte(mutateYAML(kit, "    path: bin/fixture-kit\n", "    path: '"+bad+"'\n"))); err == nil {
+			t.Errorf("tree export accepted unportable path %q", bad)
+		}
+	}
+	if _, err := DecodePackage([]byte(mutateYAML(kit, "    path: bin/fixture-kit\n", "    path: bin/tool..old\n"))); err != nil {
+		t.Fatalf("tree export rejected the legal basename tool..old: %v", err)
+	}
+	two := mutateYAML(kit, "  - name: fixture-kit\n    path: bin/fixture-kit\n", "  - name: fixture-kit\n    path: bin/fixture-kit\n  - name: fixture-kit-helper\n    path: bin/fixture-kit/helper\n")
+	if _, err := DecodePackage([]byte(two)); err == nil {
+		t.Fatal("tree export beneath another export file accepted")
 	}
 	github := mutateYAML(fixturePackageYAML, "placement:\n  mode: binary\n", "")
 	g, err := DecodePackage([]byte(github))
@@ -341,7 +387,8 @@ mcp:
 		{"bare-command-not-a-need", mutateYAML(fixtureMcpArtifactYAML, "command: \"{package:engram-fixture:command}\"", "command: fixture-host-cli"), "fixture-host-cli"},
 		{"per-target-outside-targets", mutateYAML(fixtureMcpArtifactYAML, "{claude: claude-code, codex: codex}", "{claude: claude-code, opencode: oc}"), "opencode"},
 		{"stdio-without-command", mutateYAML(fixtureMcpArtifactYAML, "  command: \"{package:engram-fixture:command}\"\n", ""), "command"},
-		{"http-with-command", mutateYAML(fixtureMcpArtifactYAML, "transport: stdio", "transport: http"), "http"},
+		{"http-with-command", fixtureHostedMcpYAML + "  command: fixture-host-cli\n", "obtains nothing"},
+		{"http-with-runner", fixtureHostedMcpYAML + "  runner:\n    tool: npx\n    reference: \"@fixture/mcp-server\"\n    version: 3.1.4\n", "obtains nothing"},
 		{"http-without-url", mutateYAML(mutateYAML(fixtureMcpArtifactYAML, "transport: stdio", "transport: http"), "  command: \"{package:engram-fixture:command}\"\n  args:\n    - --stdio\n    - {claude: claude-code, codex: codex}\n", ""), "url"},
 		{"no-targets", mutateYAML(fixtureMcpArtifactYAML, "targets: [claude, codex]\n", ""), "targets"},
 		{"mcp-block-on-skill", mutateYAML(fixtureMcpArtifactYAML, "type: mcp", "type: skill"), "mcp"},
@@ -362,19 +409,7 @@ mcp:
 			}
 		})
 	}
-	hosted := `apiVersion: patronus/v2
-family: artifact
-type: mcp
-role: tools
-name: fixture-hosted-mcp
-version: 1.0.0
-description: invented hosted server
-targets: [claude, codex, opencode]
-requires: [package:fixture-adapter]
-mcp:
-  transport: http
-  url: https://fixture.invalid/mcp
-`
+	hosted := fixtureHostedMcpYAML
 	if _, err := DecodeInstallModelArtifact([]byte(hosted)); err != nil {
 		t.Fatalf("hosted mcp artifact rejected: %v", err)
 	}
@@ -396,5 +431,49 @@ func TestValidateUniqueNames(t *testing.T) {
 	}
 	if err := ValidateUniqueNames([]string{"dup", "dup"}, nil); err == nil {
 		t.Fatal("duplicate artifact names accepted")
+	}
+}
+
+// TestExpandPlatforms (finding 12): an OS-only declaration covers every
+// supported architecture for that OS, so an asset matrix must supply all of
+// them before the declaration is satisfied.
+func TestExpandPlatforms(t *testing.T) {
+	got, err := ExpandPlatforms([]string{"linux", "darwin/arm64"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, ",") != "linux/amd64,linux/arm64,darwin/arm64" {
+		t.Fatalf("expanded = %v", got)
+	}
+	if _, err := ExpandPlatforms([]string{"plan9"}); err == nil {
+		t.Fatal("unsupported platform expanded")
+	}
+	if strings.Join(SupportedPlatforms, ",") != "linux/amd64,linux/arm64,darwin/amd64,darwin/arm64,windows/amd64,windows/arm64" {
+		t.Fatalf("supported platforms = %v", SupportedPlatforms)
+	}
+	ok := mutateYAML(mutateYAML(fixturePackageYAML, "platforms: [linux/amd64, darwin/arm64]", "platforms: [linux, darwin/arm64]"), "      linux/amd64: engram-fixture-linux-amd64.tar.gz\n", "      linux/amd64: engram-fixture-linux-amd64.tar.gz\n      linux/arm64: engram-fixture-linux-arm64.tar.gz\n")
+	if _, err := DecodePackage([]byte(ok)); err != nil {
+		t.Fatalf("complete OS-wide asset matrix rejected: %v", err)
+	}
+}
+
+// TestGithubMemberPerAsset (finding 13): a release may extract a different
+// archive member per platform (gitleaks on Windows is gitleaks.exe); members
+// overrides the shared member default per asset platform.
+func TestGithubMemberPerAsset(t *testing.T) {
+	src := mutateYAML(mutateYAML(fixturePackageYAML, "      darwin/arm64: engram-fixture-darwin-arm64.tar.gz\n    member: engram-fixture\n", "      windows/amd64: engram-fixture-windows-amd64.zip\n    member: engram-fixture\n    members:\n      windows/amd64: engram-fixture.exe\n"), "platforms: [linux/amd64, darwin/arm64]", "platforms: [linux/amd64, windows/amd64]")
+	p, err := DecodePackage([]byte(src))
+	if err != nil {
+		t.Fatalf("per-asset member rejected: %v", err)
+	}
+	g := p.From.Github
+	if g.MemberFor("windows/amd64") != "engram-fixture.exe" || g.MemberFor("linux/amd64") != "engram-fixture" {
+		t.Fatalf("members = %q / %q", g.MemberFor("windows/amd64"), g.MemberFor("linux/amd64"))
+	}
+	if _, err := DecodePackage([]byte(mutateYAML(src, "      windows/amd64: engram-fixture.exe\n", "      darwin/arm64: engram-fixture\n"))); err == nil || !strings.Contains(err.Error(), "darwin/arm64") {
+		t.Fatalf("member for a platform without an asset accepted: %v", err)
+	}
+	if _, err := DecodePackage([]byte(mutateYAML(src, "    member: engram-fixture\n    members:\n", "    members:\n"))); err != nil {
+		t.Fatalf("per-asset members without a shared default rejected: %v", err)
 	}
 }

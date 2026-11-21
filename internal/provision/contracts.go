@@ -7,7 +7,10 @@ package provision
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"strings"
 
 	"github.com/darkquasar/patronus/internal/manifest"
@@ -101,67 +104,73 @@ type Obtainer interface {
 	Obtain(context.Context, ObtainRequest) (Acquired, error)
 }
 
-// Validate enforces the destination-relative path contract and a recorded
-// digest on every verified file.
+// Validate enforces the shared destination-relative path contract and that
+// the recorded digest is the digest of Data: a File is "verified" only when
+// its bytes hash to what it records (I-6).
 func (f File) Validate() error {
-	if err := validatePath(f.Path); err != nil {
-		return err
+	if err := manifest.ValidateRelativePath(f.Path); err != nil {
+		return fmt.Errorf("file %w", err)
 	}
 	if !pins.ValidDigest(f.SHA256) {
 		return fmt.Errorf("file %q: digest %q is not sha256:<64 hex>", f.Path, f.SHA256)
 	}
-	return nil
-}
-
-func validatePath(p string) error {
-	switch {
-	case p == "":
-		return fmt.Errorf("file path is empty")
-	case strings.ContainsAny(p, "\\\x00"):
-		return fmt.Errorf("file path %q: backslashes and NUL are not allowed", p)
-	case strings.HasPrefix(p, "/"), strings.Contains(p, ":"):
-		return fmt.Errorf("file path %q must be destination-relative", p)
-	case strings.HasSuffix(p, "/"):
-		return fmt.Errorf("file path %q names a directory", p)
-	}
-	for _, seg := range strings.Split(p, "/") {
-		switch seg {
-		case "", ".", "..":
-			return fmt.Errorf("file path %q must be normalised without empty, dot or dot-dot segments", p)
-		}
+	sum := sha256.Sum256(f.Data)
+	if got := "sha256:" + hex.EncodeToString(sum[:]); got != f.SHA256 {
+		return fmt.Errorf("file %q: recorded digest %s does not match its bytes (%s)", f.Path, f.SHA256, got)
 	}
 	return nil
 }
 
-// Validate checks an acquired payload: a known origin, files only from placed
-// origins, unique (also case-insensitively) normalised paths and unique
-// command exports.
+// Validate checks an acquired payload at the handoff: a known origin, at
+// least one verified file from a placed origin and none from a delegated one,
+// a collision-free inventory under the shared path rules, the applicable
+// manager observation fields (reference, observed version, exact argv) and
+// unique absolute command exports.
 func (a Acquired) Validate() error {
 	o := a.Observation
 	if !manifest.KnownOrigin(o.Origin) {
 		return fmt.Errorf("observation: unknown origin %q", o.Origin)
 	}
-	if !manifest.PlacedOrigin(o.Origin) && len(a.Files) > 0 {
-		return fmt.Errorf("observation: delegated origin %s returned %d files; manager-owned content is never placed by Patronus", o.Origin, len(a.Files))
+	if o.Reference == "" {
+		return fmt.Errorf("observation: %s origin reports no reference", o.Origin)
 	}
-	seen := make(map[string]string, len(a.Files))
+	if manifest.PlacedOrigin(o.Origin) {
+		if len(a.Files) == 0 {
+			return fmt.Errorf("observation: placed origin %s returned no verified files", o.Origin)
+		}
+	} else {
+		if len(a.Files) > 0 {
+			return fmt.Errorf("observation: delegated origin %s returned %d files; manager-owned content is never placed by Patronus", o.Origin, len(a.Files))
+		}
+		if o.Version == "" {
+			return fmt.Errorf("observation: delegated origin %s reports no observed version", o.Origin)
+		}
+		if o.Origin != manifest.OriginPi && len(o.Executed) == 0 {
+			return fmt.Errorf("observation: delegated origin %s records no executed argv", o.Origin)
+		}
+		for _, arg := range o.Executed {
+			if arg == "" {
+				return fmt.Errorf("observation: %s executed argv carries an empty argument", o.Origin)
+			}
+		}
+	}
+	paths := make([]string, 0, len(a.Files))
 	for _, f := range a.Files {
 		if err := f.Validate(); err != nil {
 			return err
 		}
-		key := strings.ToLower(f.Path)
-		if prev, dup := seen[key]; dup {
-			if prev == f.Path {
-				return fmt.Errorf("payload: duplicate file %q", f.Path)
-			}
-			return fmt.Errorf("payload: files %q and %q collide on case-insensitive filesystems", prev, f.Path)
-		}
-		seen[key] = f.Path
+		paths = append(paths, f.Path)
+	}
+	if err := manifest.ValidateInventory(paths, nil); err != nil {
+		return fmt.Errorf("payload: %w", err)
 	}
 	names := make(map[string]bool, len(o.Commands))
 	for _, c := range o.Commands {
 		if c.Name == "" || c.Path == "" {
 			return fmt.Errorf("observation: command export needs a name and a path, got %+v", c)
+		}
+		if !filepath.IsAbs(c.Path) {
+			return fmt.Errorf("observation: %s command export %q path %q must be the absolute recorded location, never a PATH lookup", o.Origin, c.Name, c.Path)
 		}
 		if names[c.Name] {
 			return fmt.Errorf("observation: duplicate command export %q", c.Name)

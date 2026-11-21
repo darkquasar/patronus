@@ -1,9 +1,11 @@
 package manifest
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -137,6 +139,15 @@ type ExternalWiring struct {
 	Cleanup Advisory `yaml:"cleanup,omitempty" json:"cleanup,omitempty"`
 }
 
+// catalogNamePattern is the one catalogue-name grammar: lowercase, digits,
+// `_`, `.` and `-`, starting with a letter or digit. It is the grammar the
+// reference syntax (family:name[:origin], {package:name:command}) can address
+// without ambiguity; every current catalogue name already satisfies it.
+var catalogNamePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]*$`)
+
+// ValidCatalogName reports whether name is addressable by the reference grammar.
+func ValidCatalogName(name string) bool { return catalogNamePattern.MatchString(name) }
+
 // Header returns the package's shared identity header (implements Installable).
 func (p *Package) Header() Meta { return p.Meta }
 
@@ -174,6 +185,86 @@ type Placement struct {
 	Destination string `yaml:"destination,omitempty" json:"destination,omitempty"` // tree only
 }
 
+var placementFields = map[string]bool{"mode": true, "destination": true}
+
+type placementAlias Placement
+
+// UnmarshalYAML rejects unsupported placement keys.
+func (p *Placement) UnmarshalYAML(value *yaml.Node) error {
+	if err := closedMappingNode("placement", value, placementFields); err != nil {
+		return err
+	}
+	var a placementAlias
+	if err := value.Decode(&a); err != nil {
+		return err
+	}
+	*p = Placement(a)
+	return nil
+}
+
+// UnmarshalJSON rejects unsupported placement keys.
+func (p *Placement) UnmarshalJSON(data []byte) error {
+	if err := closedJSONObject("placement", data, placementFields); err != nil {
+		return err
+	}
+	var a placementAlias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*p = Placement(a)
+	return nil
+}
+
+// UnsupportedFieldError names a key outside a closed declaration block. The
+// decoders are otherwise lenient, so closed blocks check their raw keys in
+// both formats: a field that looks like a pin or a selector must never be
+// discarded silently before validation (IM-10).
+type UnsupportedFieldError struct {
+	Block   string
+	Field   string
+	Allowed []string
+}
+
+func (e *UnsupportedFieldError) Error() string {
+	return fmt.Sprintf("%s: unsupported field %q (supported: %s)", e.Block, e.Field, strings.Join(e.Allowed, ", "))
+}
+
+func sortedKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// closedMappingNode checks a YAML mapping's keys against an allowed set.
+func closedMappingNode(block string, n *yaml.Node, allowed map[string]bool) error {
+	if n.Kind != yaml.MappingNode {
+		return fmt.Errorf("%s: expected a mapping", block)
+	}
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		if key := n.Content[i].Value; !allowed[key] {
+			return &UnsupportedFieldError{Block: block, Field: key, Allowed: sortedKeys(allowed)}
+		}
+	}
+	return nil
+}
+
+// closedJSONObject checks a JSON object's keys against an allowed set.
+func closedJSONObject(block string, data []byte, allowed map[string]bool) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("%s: expected an object: %w", block, err)
+	}
+	for key := range raw {
+		if !allowed[key] {
+			return &UnsupportedFieldError{Block: block, Field: key, Allowed: sortedKeys(allowed)}
+		}
+	}
+	return nil
+}
+
 // From is the per-origin declaration block. Each origin is present when
 // declared; its YAML decoder rejects an origin outside the closed set so an
 // undeclared origin never decodes silently as an ignored field.
@@ -187,18 +278,35 @@ type From struct {
 	Pi       *PiOrigin       `yaml:"pi,omitempty" json:"pi,omitempty"`
 }
 
-// fromAlias decodes with the default struct rules; From.UnmarshalYAML wraps it
-// with the closed-set key check.
+// originFields is the closed field set of each origin block (IM-10: each
+// origin carries only the fields that origin needs).
+var originFields = map[string]map[string]bool{
+	OriginPatronus: {"reference": true, "pins": true},
+	OriginGithub:   {"repository": true, "release": true, "assets": true, "asset": true, "member": true, "members": true, "path": true, "commit": true, "attestations": true, "pins": true},
+	OriginNpm:      {"reference": true, "version": true},
+	OriginUv:       {"reference": true, "version": true},
+	OriginBrew:     {"formula": true, "tap": true},
+	OriginMise:     {"reference": true, "version": true},
+	OriginPi:       {"reference": true},
+}
+
+// fromAlias decodes with the default struct rules; the From decoders wrap it
+// with the closed-set origin and field checks.
 type fromAlias From
 
-// UnmarshalYAML implements yaml.Unmarshaler, rejecting unknown origin keys.
+// UnmarshalYAML implements yaml.Unmarshaler, rejecting unknown origin keys and
+// unsupported fields inside each origin block.
 func (f *From) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind != yaml.MappingNode {
 		return errors.New("from: expected a mapping of origin declarations")
 	}
 	for i := 0; i+1 < len(value.Content); i += 2 {
-		if key := value.Content[i].Value; !KnownOrigin(key) {
+		key := value.Content[i].Value
+		if !KnownOrigin(key) {
 			return &UnknownOriginError{Origin: key, Where: "from"}
+		}
+		if err := closedMappingNode("from."+key, value.Content[i+1], originFields[key]); err != nil {
+			return err
 		}
 	}
 	var a fromAlias
@@ -206,6 +314,59 @@ func (f *From) UnmarshalYAML(value *yaml.Node) error {
 		return err
 	}
 	*f = From(a)
+	return nil
+}
+
+// UnmarshalJSON mirrors UnmarshalYAML for JSON documents (the discovery index).
+func (f *From) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("from: expected an object of origin declarations: %w", err)
+	}
+	for _, key := range sortedRawKeys(raw) {
+		if !KnownOrigin(key) {
+			return &UnknownOriginError{Origin: key, Where: "from"}
+		}
+		if err := closedJSONObject("from."+key, raw[key], originFields[key]); err != nil {
+			return err
+		}
+	}
+	var a fromAlias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*f = From(a)
+	return nil
+}
+
+func sortedRawKeys(m map[string]json.RawMessage) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+type packageAlias Package
+
+// UnmarshalJSON rejects the retired top-level recipe keys in JSON documents,
+// matching the YAML pre-decode scan.
+func (p *Package) UnmarshalJSON(data []byte) error {
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	for _, key := range sortedRawKeys(raw) {
+		if why, retired := retiredPackageFields[key]; retired {
+			return fmt.Errorf("retired field %q: %s", key, why)
+		}
+	}
+	var a packageAlias
+	if err := json.Unmarshal(data, &a); err != nil {
+		return err
+	}
+	*p = Package(a)
 	return nil
 }
 
@@ -255,7 +416,8 @@ type GithubOrigin struct {
 	Release    string            `yaml:"release,omitempty" json:"release,omitempty"` // release tag
 	Assets     map[string]string `yaml:"assets,omitempty" json:"assets,omitempty"`   // platform -> asset name
 	Asset      string            `yaml:"asset,omitempty" json:"asset,omitempty"`     // platform-independent asset name
-	Member     string            `yaml:"member,omitempty" json:"member,omitempty"`   // archive member to extract
+	Member     string            `yaml:"member,omitempty" json:"member,omitempty"`   // archive member to extract (shared default)
+	Members    map[string]string `yaml:"members,omitempty" json:"members,omitempty"` // platform -> exact member, overriding Member per asset
 	Path       string            `yaml:"path,omitempty" json:"path,omitempty"`       // file in the repository tree
 	Commit     string            `yaml:"commit,omitempty" json:"commit,omitempty"`   // commit the file is taken at
 
@@ -265,6 +427,16 @@ type GithubOrigin struct {
 	// validation offline.
 	Attestations *pins.AttestationDeclaration `yaml:"attestations,omitempty" json:"attestations,omitempty"`
 	Pins         *pins.PinSet                 `yaml:"pins,omitempty" json:"pins,omitempty"`
+}
+
+// MemberFor returns the archive member to extract for a platform: the exact
+// per-asset member when declared, otherwise the shared default ("" when the
+// download is the file itself).
+func (g *GithubOrigin) MemberFor(platform string) string {
+	if m, ok := g.Members[platform]; ok {
+		return m
+	}
+	return g.Member
 }
 
 // ManagerOrigin is a delegated manager reference with an exact version
@@ -336,8 +508,11 @@ func ParseRequirement(text string) (Requirement, error) {
 		return Requirement{}, &InvalidRequirementError{Text: text, Reason: fmt.Sprintf("unknown family %q (want artifact or package)", parts[0])}
 	}
 	name := parts[1]
-	if name == "" || strings.ContainsAny(name, " \t\n") {
+	if name == "" {
 		return Requirement{}, &InvalidRequirementError{Text: text, Reason: "missing item name"}
+	}
+	if !ValidCatalogName(name) {
+		return Requirement{}, &InvalidRequirementError{Text: text, Reason: fmt.Sprintf("item name %q is not a valid catalogue name", name)}
 	}
 	r := Requirement{Family: family, Name: name}
 	if len(parts) == 3 {
@@ -368,7 +543,7 @@ func (c CommandReference) String() string {
 	return "{package:" + c.Package + ":command:" + c.Export + "}"
 }
 
-var commandReferencePattern = regexp.MustCompile(`^\{package:([^:{}\s]+):command(?::([^:{}\s]+))?\}$`)
+var commandReferencePattern = regexp.MustCompile(`^\{package:([a-z0-9][a-z0-9_.-]*):command(?::([^:{}\s]+))?\}$`)
 
 // ParseCommandReference parses one whole placeholder token.
 func ParseCommandReference(text string) (CommandReference, error) {
@@ -439,6 +614,37 @@ func (a McpArg) MarshalYAML() (interface{}, error) {
 		return a.PerTarget, nil
 	}
 	return a.Value, nil
+}
+
+// UnmarshalJSON mirrors UnmarshalYAML: a string or a harness-keyed object.
+func (a *McpArg) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	switch {
+	case strings.HasPrefix(trimmed, "\""):
+		var v string
+		if err := json.Unmarshal(data, &v); err != nil {
+			return err
+		}
+		*a = McpArg{Value: v}
+		return nil
+	case strings.HasPrefix(trimmed, "{"):
+		var m map[string]string
+		if err := json.Unmarshal(data, &m); err != nil {
+			return err
+		}
+		*a = McpArg{PerTarget: m}
+		return nil
+	default:
+		return fmt.Errorf("mcp arg: expected a string or a per-harness object, got %s", trimmed)
+	}
+}
+
+// MarshalJSON mirrors MarshalYAML.
+func (a McpArg) MarshalJSON() ([]byte, error) {
+	if a.PerTarget != nil {
+		return json.Marshal(a.PerTarget)
+	}
+	return json.Marshal(a.Value)
 }
 
 // InstallModelArtifact is an artifact under the install-model vocabulary: the

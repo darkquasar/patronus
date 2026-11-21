@@ -118,6 +118,11 @@ func (m MappingSet) Validate() error {
 	}
 	seenRows := map[[2]string]bool{}
 	seenTargets := map[string]string{}
+	type bareOwner struct {
+		family manifest.Family
+		legacy string
+	}
+	seenNames := map[string]bareOwner{}
 	for _, r := range m.Rows {
 		if r.Legacy == "" {
 			return &MappingError{Reason: "row with empty legacy identity"}
@@ -144,6 +149,18 @@ func (m MappingSet) Validate() error {
 				return &MappingError{Legacy: r.Legacy, Reason: fmt.Sprintf("target %s is also produced by row %q", target, owner)}
 			}
 			seenTargets[target] = r.Legacy
+		}
+		for _, t := range []struct {
+			family manifest.Family
+			name   string
+		}{{manifest.FamilyArtifact, r.Artifact}, {manifest.FamilyPackage, r.Package}} {
+			if t.name == "" {
+				continue
+			}
+			if owner, dup := seenNames[t.name]; dup && owner.family != t.family {
+				return &MappingError{Legacy: r.Legacy, Reason: fmt.Sprintf("bare name %q is produced as a %s here and as a %s by row %q; an artifact and a package never share a name (I-8)", t.name, t.family, owner.family, owner.legacy)}
+			}
+			seenNames[t.name] = bareOwner{t.family, r.Legacy}
 		}
 	}
 	return nil

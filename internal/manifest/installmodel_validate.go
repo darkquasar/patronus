@@ -89,6 +89,9 @@ func (p *Package) checkAdvisory(field string, text Advisory, reqs []Requirement)
 	for _, ref := range refs {
 		switch {
 		case ref.Package == p.Name:
+			if ref.Export == "" && len(p.Commands) == 0 {
+				return fmt.Errorf("%s: %s names this package's default command, but the package exports no command", field, ref)
+			}
 			if ref.Export != "" && !p.HasCommand(ref.Export) {
 				return fmt.Errorf("%s: %s names export %q, which the package does not declare", field, ref, ref.Export)
 			}
@@ -160,24 +163,175 @@ func (p *Package) validatePins(origin, identity string, set *pins.PinSet) error 
 	if set.Identity != identity {
 		return fmt.Errorf("from.%s: pin set identity %q does not match %q", origin, set.Identity, identity)
 	}
+	if err := p.validateAttestationPolicy(origin, set); err != nil {
+		return err
+	}
+	return p.validatePinDeclaration(origin, set)
+}
+
+// validatePinDeclaration requires a present pin set to match the declaration
+// it was generated from in both directions: the expanded platform set, one
+// pin per concrete platform for per-platform assets (or exactly one universal
+// pin for a single asset, a repository file or a catalogue tarball), the
+// release tag or commit as provenance ref, the member per platform and the
+// asset name in the location. An edited declaration therefore never keeps an
+// old mark valid.
+func (p *Package) validatePinDeclaration(origin string, set *pins.PinSet) error {
+	expanded, err := ExpandPlatforms(p.Platforms)
+	if err != nil {
+		return err
+	}
+	if !sameSet(set.Platforms, expanded) {
+		return fmt.Errorf("from.%s: pin set covers platforms (%s) but the declaration expands to (%s); regenerate the pins", origin, strings.Join(set.Platforms, ", "), strings.Join(expanded, ", "))
+	}
+	single := func(ref, member, asset string) error {
+		if len(set.Pins) != 1 || set.Pins[0].Platform != "" {
+			return fmt.Errorf("from.%s: this declaration takes exactly one platform-independent pin, got %d pin(s)", origin, len(set.Pins))
+		}
+		return p.checkPin(origin, set.Pins[0], ref, member, asset)
+	}
+	if origin == OriginPatronus {
+		return single("", "", "")
+	}
+	g := p.From.Github
+	switch {
+	case g.Path != "":
+		return single(g.Commit, "", "")
+	case g.Asset != "":
+		return single(g.Release, g.Member, g.Asset)
+	}
+	seen := map[string]bool{}
 	for _, pin := range set.Pins {
-		if pin.Platform != "" && len(p.Platforms) > 0 && !anyCovers(p.Platforms, pin.Platform) {
-			return fmt.Errorf("from.%s: pin for %s is outside the declared platforms (%s)", origin, pin.Platform, strings.Join(p.Platforms, ", "))
+		if pin.Platform == "" {
+			return fmt.Errorf("from.github: per-platform assets take one pin per platform; a pin without a platform does not belong in this set")
+		}
+		asset, ok := g.Assets[pin.Platform]
+		if !ok {
+			return fmt.Errorf("from.github: pin for %s has no declared asset (declared platforms expand to %s)", pin.Platform, strings.Join(expanded, ", "))
+		}
+		seen[pin.Platform] = true
+		if err := p.checkPin(origin, pin, g.Release, g.MemberFor(pin.Platform), asset); err != nil {
+			return err
+		}
+	}
+	for _, platform := range expanded {
+		if !seen[platform] {
+			return fmt.Errorf("from.github: no pin for %s, which the declared platforms cover; regenerate the pins", platform)
 		}
 	}
 	return nil
 }
 
+func (p *Package) checkPin(origin string, pin pins.Pin, ref, member, asset string) error {
+	name := pin.Name()
+	if ref != "" && pin.Provenance.Ref != ref {
+		what := "release"
+		if p.From.Github != nil && p.From.Github.Path != "" {
+			what = "commit"
+		}
+		return fmt.Errorf("from.%s: pin %s was resolved at ref %q, but the declaration names %s %q; regenerate the pins", origin, name, pin.Provenance.Ref, what, ref)
+	}
+	if pin.Member != member {
+		return fmt.Errorf("from.%s: pin %s extracts member %q, but the declaration names member %q; regenerate the pins", origin, name, pin.Member, member)
+	}
+	if asset != "" && !strings.HasSuffix(pin.URL, "/"+asset) {
+		return fmt.Errorf("from.%s: pin %s location %q does not name the declared asset %q; regenerate the pins", origin, name, pin.URL, asset)
+	}
+	return nil
+}
+
+func sameSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	seen := make(map[string]bool, len(a))
+	for _, s := range a {
+		seen[s] = true
+	}
+	for _, s := range b {
+		if !seen[s] {
+			return false
+		}
+	}
+	return true
+}
+
+// validateAttestationPolicy compares the authored attestation declaration with
+// the marked one so the manifest and its pins never disagree about whether
+// attestations are verified and which publisher identity they bind (IM-18).
+// Discovery metadata stays resolver-owned and is not compared.
+func (p *Package) validateAttestationPolicy(origin string, set *pins.PinSet) error {
+	markedDeclared := set.Attestations != nil && set.Attestations.Declared
+	if origin != OriginGithub {
+		if markedDeclared {
+			return fmt.Errorf("from.%s: pin set declares attestations, which only the github origin supports", origin)
+		}
+		return nil
+	}
+	authored := p.From.Github.Attestations
+	authoredDeclared := authored != nil && authored.Declared
+	if authoredDeclared != markedDeclared {
+		return fmt.Errorf("from.github.attestations: the manifest declares attestations=%t but the marked pin set records declared=%t; regenerate the pins after changing the declaration", authoredDeclared, markedDeclared)
+	}
+	if !authoredDeclared {
+		return nil
+	}
+	if authored.Repository != set.Attestations.Repository || authored.Workflow != set.Attestations.Workflow {
+		return fmt.Errorf("from.github.attestations: the manifest binds %s %s but the marked pin set binds %s %s; regenerate the pins after changing the publisher identity", authored.Repository, authored.Workflow, set.Attestations.Repository, set.Attestations.Workflow)
+	}
+	return nil
+}
+
 var (
-	repositoryPattern   = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
-	commitPattern       = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	exactVersionPattern = regexp.MustCompile(`^[0-9][0-9A-Za-z._+-]*$`)
-	commandNamePattern  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
-	hostToolPattern     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@/-]*$`)
+	repositoryPattern  = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
+	commitPattern      = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	commandNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+	// hostToolPattern admits bare executable names only: no path separators,
+	// so a need or an MCP command can never smuggle a relative or absolute path.
+	hostToolPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.@+-]*$`)
+
+	// pep440ExactPattern is the canonical PEP 440 public version with an
+	// optional local segment: no specifiers, no wildcards, no "v" prefix.
+	pep440ExactPattern = regexp.MustCompile(`^([1-9][0-9]*!)?(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))*((a|b|rc)(0|[1-9][0-9]*))?(\.post(0|[1-9][0-9]*))?(\.dev(0|[1-9][0-9]*))?(\+[a-z0-9]+(\.[a-z0-9]+)*)?$`)
+	miseVersionPattern = regexp.MustCompile(`^[0-9][0-9A-Za-z._+-]*$`)
 )
+
+// runnerTools is the closed set of MCP ephemeral executors (IM-08) and the
+// manager whose exact-version rule governs the launched reference.
+var runnerTools = map[string]string{
+	"npx": OriginNpm, "pnpx": OriginNpm, "bunx": OriginNpm,
+	"uvx": OriginUv, "pipx": OriginUv, "uv": OriginUv,
+}
+
+// RunnerTools lists the supported MCP runner executors in canonical order.
+var RunnerTools = []string{"npx", "pnpx", "bunx", "uvx", "pipx", "uv"}
 
 var platformOS = map[string]bool{"linux": true, "darwin": true, "windows": true}
 var platformArch = map[string]bool{"amd64": true, "arm64": true}
+
+// SupportedPlatforms is the closed os/arch set Patronus builds and places for
+// (the published GOOS/GOARCH pairs: linux, darwin and windows on amd64 and
+// arm64). An OS-only platform declaration expands over its architectures.
+var SupportedPlatforms = []string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "windows/amd64", "windows/arm64"}
+
+// ExpandPlatforms expands declared platforms ("os" or "os/arch") into the
+// concrete os/arch set they cover, in declaration order without duplicates.
+func ExpandPlatforms(declared []string) ([]string, error) {
+	var out []string
+	seen := map[string]bool{}
+	for _, d := range declared {
+		if _, _, err := ParsePlatform(d); err != nil {
+			return nil, err
+		}
+		for _, concrete := range SupportedPlatforms {
+			if PlatformCovers(d, concrete) && !seen[concrete] {
+				seen[concrete] = true
+				out = append(out, concrete)
+			}
+		}
+	}
+	return out, nil
+}
 
 // ParsePlatform splits "os" or "os/arch" into its parts, validating both
 // against the supported sets. arch is "" for an OS-only platform.
@@ -206,10 +360,35 @@ func PlatformCovers(declared, platform string) bool {
 	return dos == pos && (darch == "" || darch == parch)
 }
 
-// ExactVersion reports whether v is an exact, non-floating manager version:
-// it starts with a digit and carries no range or wildcard operator.
-func ExactVersion(v string) bool {
-	return exactVersionPattern.MatchString(v) && !strings.ContainsAny(v, "*^~<>=|")
+// ExactVersionFor reports whether v identifies exactly one release under the
+// named manager's rules (IM-10). npm requires a full SemVer MAJOR.MINOR.PATCH
+// with optional prerelease/build and no range characters; uv requires an
+// exact PEP 440 version with no specifiers or wildcards and at least one dot;
+// mise requires an exact version string with at least one dot and no
+// wildcard, latest, lts, x or * segment. Any other manager has no rule and
+// every version is rejected.
+func ExactVersionFor(manager, v string) bool {
+	if v == "" || strings.ContainsAny(v, " \t*^~<>=|,") {
+		return false
+	}
+	switch manager {
+	case OriginNpm:
+		return ValidPackageVersion(v)
+	case OriginUv:
+		return strings.Contains(v, ".") && pep440ExactPattern.MatchString(v)
+	case OriginMise:
+		if !strings.Contains(v, ".") || !miseVersionPattern.MatchString(v) {
+			return false
+		}
+		for _, seg := range strings.FieldsFunc(v, func(r rune) bool { return r == '.' || r == '-' || r == '+' }) {
+			switch strings.ToLower(seg) {
+			case "x", "latest", "lts":
+				return false
+			}
+		}
+		return true
+	}
+	return false
 }
 
 // Validate checks the package declaration without touching the filesystem or
@@ -228,6 +407,9 @@ func (p *Package) Validate() error {
 	}
 	if p.Name == "" {
 		return errors.New("missing name")
+	}
+	if !ValidCatalogName(p.Name) {
+		return fmt.Errorf("name %q is not a valid catalogue name (lowercase letters, digits, '_', '.', '-'; the reference grammar family:name[:origin] must address it)", p.Name)
 	}
 	if p.Version == "" {
 		return errors.New("missing version")
@@ -248,6 +430,9 @@ func (p *Package) Validate() error {
 	}
 	if err := p.From.validate(); err != nil {
 		return err
+	}
+	if len(p.Platforms) == 0 {
+		return errors.New("platforms: declare the supported platforms (os or os/arch entries); IM-10 requires an explicit support statement")
 	}
 	if err := validateUniqueNames("platforms", p.Platforms, func(s string) error {
 		_, _, err := ParsePlatform(s)
@@ -280,6 +465,9 @@ func (p *Package) Validate() error {
 		}
 		return nil
 	}); err != nil {
+		return err
+	}
+	if err := validatePreferOrder(p.Prefer, declared); err != nil {
 		return err
 	}
 	if err := validateUniqueNames("commands", commandNames(p.Commands), func(s string) error {
@@ -317,6 +505,45 @@ func (p *Package) Validate() error {
 	})
 }
 
+// validatePreferOrder applies IM-10's author preference order: with one
+// origin the order is implied (prefer may be omitted or must equal it); with
+// several origins prefer is required and must order every declared origin, so
+// the fallback the selector follows (IM-24) is fully authored.
+func validatePreferOrder(prefer, declared []string) error {
+	if len(declared) == 1 {
+		if len(prefer) == 0 || (len(prefer) == 1 && prefer[0] == declared[0]) {
+			return nil
+		}
+		return fmt.Errorf("prefer: a single-origin package may omit prefer or name only %s", declared[0])
+	}
+	if len(prefer) == 0 {
+		return fmt.Errorf("prefer: declare the author preference order over the declared origins (%s)", strings.Join(declared, ", "))
+	}
+	for _, o := range declared {
+		if !contains(prefer, o) {
+			return fmt.Errorf("prefer: declared origin %q is missing from the preference order (%s); every declared origin needs a position", o, strings.Join(prefer, ", "))
+		}
+	}
+	return nil
+}
+
+// ValidatePublished is the publication-time validator: everything Validate
+// checks, plus a marked pin set on every placed origin. Validate alone is the
+// authoring-input rule (a manifest before `patronus package pin` has no pins);
+// the catalogue check and the discovery index use this one.
+func (p *Package) ValidatePublished() error {
+	if err := p.Validate(); err != nil {
+		return err
+	}
+	if g := p.From.Github; g != nil && g.Pins == nil {
+		return errors.New("from.github: a published package carries generated pins; run `patronus package pin <name> --deploy`")
+	}
+	if pt := p.From.Patronus; pt != nil && pt.Pins == nil {
+		return errors.New("from.patronus: a published package carries generated pins (the catalogue tarball digest from the build)")
+	}
+	return nil
+}
+
 func commandNames(cs []CommandExport) []string {
 	out := make([]string, len(cs))
 	for i, c := range cs {
@@ -351,7 +578,7 @@ func (f From) validate() error {
 		if !repositoryPattern.MatchString(g.Repository) {
 			return fmt.Errorf("from.github: repository %q must be owner/repo", g.Repository)
 		}
-		release := g.Release != "" || len(g.Assets) > 0 || g.Asset != "" || g.Member != ""
+		release := g.Release != "" || len(g.Assets) > 0 || g.Asset != "" || g.Member != "" || len(g.Members) > 0
 		tree := g.Path != "" || g.Commit != ""
 		switch {
 		case release && tree:
@@ -373,6 +600,14 @@ func (f From) validate() error {
 			if (len(g.Assets) == 0) == (g.Asset == "") {
 				return errors.New("from.github: a release declares per-platform assets or one platform-independent asset")
 			}
+			for platform, member := range g.Members {
+				if _, ok := g.Assets[platform]; !ok {
+					return fmt.Errorf("from.github.members: %s has a member but no asset (members override member per declared asset platform)", platform)
+				}
+				if member == "" {
+					return fmt.Errorf("from.github.members: empty member for %s", platform)
+				}
+			}
 		default:
 			return errors.New("from.github: declare a release with assets or a repository file (path + commit)")
 		}
@@ -387,8 +622,8 @@ func (f From) validate() error {
 		if m.ref.Reference == "" {
 			return fmt.Errorf("from.%s: missing reference", m.name)
 		}
-		if !ExactVersion(m.ref.Version) {
-			return fmt.Errorf("from.%s: reference %q needs an exact version, got %q", m.name, m.ref.Reference, m.ref.Version)
+		if !ExactVersionFor(m.name, m.ref.Version) {
+			return fmt.Errorf("from.%s: reference %q needs an exact %s version, got %q", m.name, m.ref.Reference, m.name, m.ref.Version)
 		}
 	}
 	if b := f.Brew; b != nil {
@@ -408,11 +643,16 @@ func (f From) validate() error {
 }
 
 // validateAssets checks github per-platform asset keys against the declared
-// platforms: every key is a concrete os/arch covered by the declaration, and
-// every declared platform has an asset.
+// platforms: every key is a concrete os/arch inside the declaration, and
+// every concrete platform the declaration expands to has its own asset, so an
+// OS-only declaration is satisfied only by the complete architecture matrix.
 func (f From) validateAssets(platforms []string) error {
 	if f.Github == nil || len(f.Github.Assets) == 0 {
 		return nil
+	}
+	expanded, err := ExpandPlatforms(platforms)
+	if err != nil {
+		return fmt.Errorf("platforms: %w", err)
 	}
 	for key := range f.Github.Assets {
 		_, arch, err := ParsePlatform(key)
@@ -425,32 +665,16 @@ func (f From) validateAssets(platforms []string) error {
 		if f.Github.Assets[key] == "" {
 			return fmt.Errorf("from.github.assets: empty asset name for %s", key)
 		}
-		if len(platforms) > 0 && !anyCovers(platforms, key) {
+		if !contains(expanded, key) {
 			return fmt.Errorf("from.github.assets: %s is outside the declared platforms (%s)", key, strings.Join(platforms, ", "))
 		}
 	}
-	for _, p := range platforms {
-		covered := false
-		for key := range f.Github.Assets {
-			if PlatformCovers(p, key) {
-				covered = true
-				break
-			}
-		}
-		if !covered {
-			return fmt.Errorf("from.github.assets: no asset for declared platform %s", p)
+	for _, concrete := range expanded {
+		if _, ok := f.Github.Assets[concrete]; !ok {
+			return fmt.Errorf("from.github.assets: no asset for %s, which the declared platforms (%s) cover", concrete, strings.Join(platforms, ", "))
 		}
 	}
 	return nil
-}
-
-func anyCovers(declared []string, platform string) bool {
-	for _, d := range declared {
-		if PlatformCovers(d, platform) {
-			return true
-		}
-	}
-	return false
 }
 
 // validatePlacement applies IM-11: placed origins need a placement mode
@@ -499,10 +723,15 @@ func (p *Package) validatePlacement() error {
 		if p.Placement.Destination == "" {
 			return errors.New("placement: tree placement requires a destination")
 		}
+		var paths []string
 		for _, c := range p.Commands {
-			if c.Path == "" || strings.HasPrefix(c.Path, "/") || strings.Contains(c.Path, "..") || strings.Contains(c.Path, "\\") {
-				return fmt.Errorf("commands: tree export %q needs a destination-relative path, got %q", c.Name, c.Path)
+			if err := ValidateRelativePath(c.Path); err != nil {
+				return fmt.Errorf("commands: tree export %q needs a destination-relative path: %w", c.Name, err)
 			}
+			paths = append(paths, c.Path)
+		}
+		if err := ValidateInventory(paths, nil); err != nil {
+			return fmt.Errorf("commands: tree exports collide: %w", err)
 		}
 	default:
 		return fmt.Errorf("placement: unknown mode %q (want binary or tree)", p.Placement.Mode)
@@ -539,6 +768,9 @@ func FindCommandReferences(text string) ([]CommandReference, error) {
 func (a *InstallModelArtifact) Validate() error {
 	if err := validateMeta(a.Meta, FamilyArtifact); err != nil {
 		return err
+	}
+	if !ValidCatalogName(a.Name) {
+		return fmt.Errorf("name %q is not a valid catalogue name (lowercase letters, digits, '_', '.', '-'; the reference grammar family:name must address it)", a.Name)
 	}
 	reqs, err := a.Requirements()
 	if err != nil {
@@ -615,7 +847,7 @@ func (a *InstallModelArtifact) validateMcp(reqs []Requirement) error {
 			if err := a.validateRunner(m.Runner); err != nil {
 				return err
 			}
-		} else if err := a.validateCommand(m.Command, reqs); err != nil {
+		} else if err := a.validateCommand(m.Command, m.Args, reqs); err != nil {
 			return err
 		}
 		for _, arg := range m.Args {
@@ -623,9 +855,17 @@ func (a *InstallModelArtifact) validateMcp(reqs []Requirement) error {
 				if len(arg.PerTarget) == 0 {
 					return fmt.Errorf("mcp artifact %q: empty per-harness argument", a.Name)
 				}
-				for harness := range arg.PerTarget {
+				for harness, value := range arg.PerTarget {
 					if !contains(a.Targets, harness) {
 						return fmt.Errorf("mcp artifact %q: per-harness argument names %q, which is not a declared target (%s)", a.Name, harness, strings.Join(a.Targets, ", "))
+					}
+					if err := a.validateReferences(value, reqs); err != nil {
+						return fmt.Errorf("per-harness argument for %s: %w", harness, err)
+					}
+				}
+				for _, target := range a.Targets {
+					if _, ok := arg.PerTarget[target]; !ok {
+						return fmt.Errorf("mcp artifact %q: per-harness argument has no value for declared target %q; every rendered target needs a value", a.Name, target)
 					}
 				}
 				continue
@@ -641,8 +881,11 @@ func (a *InstallModelArtifact) validateMcp(reqs []Requirement) error {
 }
 
 // validateCommand accepts a command-path placeholder for a required package or
-// a bare host command declared in needs (IM-07).
-func (a *InstallModelArtifact) validateCommand(command string, reqs []Requirement) error {
+// a bare host command declared in needs (IM-07). Every spelling of a package
+// executor (npx, pnpx, bunx, uvx, pipx, `uv run`, `uv tool run`) is a runner
+// invocation and must use the pinned runner block (IM-08, AC-05), otherwise
+// a floating package reference in args would bypass pin validation.
+func (a *InstallModelArtifact) validateCommand(command string, args []McpArg, reqs []Requirement) error {
 	if strings.HasPrefix(command, "{") {
 		ref, err := ParseCommandReference(command)
 		if err != nil {
@@ -656,10 +899,35 @@ func (a *InstallModelArtifact) validateCommand(command string, reqs []Requiremen
 	if strings.ContainsAny(command, " \t") {
 		return fmt.Errorf("mcp artifact %q: command %q must be a single executable; put arguments in args", a.Name, command)
 	}
+	if _, executor := runnerTools[command]; executor && (command != "uv" || uvRunForm(args)) {
+		return fmt.Errorf("mcp artifact %q: command %q is a package executor; declare it under runner {tool: %s, reference, version|commit} so the launched package is pinned (IM-08)", a.Name, command, command)
+	}
+	if strings.ContainsAny(command, `/\`) || !hostToolPattern.MatchString(command) {
+		return fmt.Errorf("mcp artifact %q: host command %q must be a bare executable name resolved on PATH, not a path", a.Name, command)
+	}
 	if !contains(a.Needs, command) {
 		return fmt.Errorf("mcp artifact %q: host command %q must be declared in needs", a.Name, command)
 	}
 	return nil
+}
+
+// uvRunForm reports whether args spell `uv run …` or `uv tool run …`, the
+// ephemeral-environment forms that launch a package.
+func uvRunForm(args []McpArg) bool {
+	var literals []string
+	for _, arg := range args {
+		if arg.PerTarget != nil {
+			break
+		}
+		literals = append(literals, arg.Value)
+	}
+	switch {
+	case len(literals) >= 1 && literals[0] == "run":
+		return true
+	case len(literals) >= 2 && literals[0] == "tool" && literals[1] == "run":
+		return true
+	}
+	return false
 }
 
 // validateRunner applies IM-08: the runner's host tool is a declared need and
@@ -668,6 +936,10 @@ func (a *InstallModelArtifact) validateRunner(r *McpRunner) error {
 	if r.Tool == "" || r.Reference == "" {
 		return fmt.Errorf("mcp artifact %q: runner needs tool and reference", a.Name)
 	}
+	manager, known := runnerTools[r.Tool]
+	if !known {
+		return fmt.Errorf("mcp artifact %q: runner tool %q is not a supported executor (want one of %s)", a.Name, r.Tool, strings.Join(RunnerTools, ", "))
+	}
 	if !contains(a.Needs, r.Tool) {
 		return fmt.Errorf("mcp artifact %q: runner tool %q must be declared in needs", a.Name, r.Tool)
 	}
@@ -675,8 +947,8 @@ func (a *InstallModelArtifact) validateRunner(r *McpRunner) error {
 	case r.Version != "" && r.Commit != "":
 		return fmt.Errorf("mcp artifact %q: runner reference %q pins version and commit; declare one", a.Name, r.Reference)
 	case r.Version != "":
-		if !ExactVersion(r.Version) {
-			return fmt.Errorf("mcp artifact %q: runner reference %q has floating version %q; pin an exact version", a.Name, r.Reference, r.Version)
+		if !ExactVersionFor(manager, r.Version) {
+			return fmt.Errorf("mcp artifact %q: runner reference %q has floating version %q; pin an exact %s version", a.Name, r.Reference, r.Version, manager)
 		}
 	case r.Commit != "":
 		if !commitPattern.MatchString(r.Commit) {

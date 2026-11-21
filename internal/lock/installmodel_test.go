@@ -59,24 +59,36 @@ func TestLockV5DecodeRejections(t *testing.T) {
 		edit func(*LockV5)
 		want string
 	}{
-		"legacy-version":         {func(l *LockV5) { l.Version = 4 }, "migrate"},
-		"newer-version":          {func(l *LockV5) { l.Version = 6 }, "upgrade"},
-		"missing-target":         {func(l *LockV5) { l.Target = "" }, "target"},
-		"unknown-target":         {func(l *LockV5) { l.Target = "emacs" }, "emacs"},
-		"recipe-kind":            {func(l *LockV5) { l.Entries[1].Kind = "recipe" }, "recipe"},
-		"unknown-origin":         {func(l *LockV5) { l.Entries[1].Origin = "cargo" }, "cargo"},
-		"package-without-origin": {func(l *LockV5) { l.Entries[1].Origin = "" }, "engram-fixture"},
-		"placed-without-pin":     {func(l *LockV5) { l.Entries[1].PinDigest = "" }, "engram-fixture"},
-		"delegated-with-pin":     {func(l *LockV5) { l.Entries[2].PinDigest = "sha256:" + strings.Repeat("cd", 32) }, "fixture-cli"},
-		"malformed-pin":          {func(l *LockV5) { l.Entries[1].PinDigest = "abc" }, "engram-fixture"},
-		"artifact-with-origin":   {func(l *LockV5) { l.Entries[0].Origin = "github" }, "fixture-skill"},
-		"missing-source":         {func(l *LockV5) { l.Entries[0].Source = "" }, "fixture-skill"},
-		"native-non-pi-origin":   {func(l *LockV5) { l.Entries[3].Origin = "npm" }, "fx-pi-pkg"},
-		"native-bad-source":      {func(l *LockV5) { l.Entries[3].NativeSource = "fx-pi-pkg" }, "npm:name@version"},
-		"pi-without-native":      {func(l *LockV5) { l.Entries[3].NativeSource = "" }, "fx-pi-pkg"},
-		"missing-reference":      {func(l *LockV5) { l.Entries[2].Reference = "" }, "fixture-cli"},
-		"missing-sha":            {func(l *LockV5) { l.Entries[1].SHA256 = "" }, "engram-fixture"},
-		"duplicate-name":         {func(l *LockV5) { l.Entries[0].Name = "engram-fixture" }, "engram-fixture"},
+		"legacy-version": {func(l *LockV5) { l.Version = 4 }, "migrate"},
+		"newer-version":  {func(l *LockV5) { l.Version = 6 }, "upgrade"},
+		"unknown-target": {func(l *LockV5) { l.Target = "emacs" }, "emacs"},
+		// Finding 18: a pi package still needs a pi-target lock; an absent target is legal otherwise.
+		"pi-package-without-target":    {func(l *LockV5) { l.Target = "" }, "fx-pi-pkg"},
+		"placed-without-pin-or-status": {func(l *LockV5) { l.Entries[1].PinDigest = "" }, "engram-fixture"},
+		"unresolved-with-pin":          {func(l *LockV5) { l.Entries[1].PinStatus = PinStatusUnresolved }, "engram-fixture"},
+		"unknown-pin-status":           {func(l *LockV5) { l.Entries[1].PinDigest = ""; l.Entries[1].PinStatus = "guess" }, "guess"},
+		"delegated-with-pin-status":    {func(l *LockV5) { l.Entries[2].PinStatus = PinStatusUnresolved }, "fixture-cli"},
+		// Finding 26: every supplied digest uses its wire format and status is plugin-only.
+		"malformed-manifest-sha": {func(l *LockV5) { l.Entries[1].SHA256 = "x" }, "engram-fixture"},
+		"malformed-tarball-sha":  {func(l *LockV5) { l.Entries[0].TarballSha256 = "sha256:zz" }, "fixture-skill"},
+		"artifact-with-status":   {func(l *LockV5) { l.Entries[0].Status = StatusVerified }, "fixture-skill"},
+		"package-with-status":    {func(l *LockV5) { l.Entries[1].Status = StatusMissing }, "engram-fixture"},
+		"plugin-with-sha":        {func(l *LockV5) { l.Entries[4].SHA256 = "sha256:" + strings.Repeat("ab", 32) }, "fixture-plugin"},
+		// Finding 19 (lock half): the native source and the reference agree.
+		"native-source-differs-from-reference": {func(l *LockV5) { l.Entries[3].NativeSource = "npm:fx-pi-pkg@1.0.1" }, "fx-pi-pkg"},
+		"recipe-kind":                          {func(l *LockV5) { l.Entries[1].Kind = "recipe" }, "recipe"},
+		"unknown-origin":                       {func(l *LockV5) { l.Entries[1].Origin = "cargo" }, "cargo"},
+		"package-without-origin":               {func(l *LockV5) { l.Entries[1].Origin = "" }, "engram-fixture"},
+		"delegated-with-pin":                   {func(l *LockV5) { l.Entries[2].PinDigest = "sha256:" + strings.Repeat("cd", 32) }, "fixture-cli"},
+		"malformed-pin":                        {func(l *LockV5) { l.Entries[1].PinDigest = "abc" }, "engram-fixture"},
+		"artifact-with-origin":                 {func(l *LockV5) { l.Entries[0].Origin = "github" }, "fixture-skill"},
+		"missing-source":                       {func(l *LockV5) { l.Entries[0].Source = "" }, "fixture-skill"},
+		"native-non-pi-origin":                 {func(l *LockV5) { l.Entries[3].Origin = "npm" }, "fx-pi-pkg"},
+		"native-bad-source":                    {func(l *LockV5) { l.Entries[3].NativeSource = "fx-pi-pkg" }, "npm:name@version"},
+		"pi-without-native":                    {func(l *LockV5) { l.Entries[3].NativeSource = "" }, "fx-pi-pkg"},
+		"missing-reference":                    {func(l *LockV5) { l.Entries[2].Reference = "" }, "fixture-cli"},
+		"missing-sha":                          {func(l *LockV5) { l.Entries[1].SHA256 = "" }, "engram-fixture"},
+		"duplicate-name":                       {func(l *LockV5) { l.Entries[0].Name = "engram-fixture" }, "engram-fixture"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -91,5 +103,34 @@ func TestLockV5DecodeRejections(t *testing.T) {
 				t.Fatalf("error %v does not name %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// TestLockV5LegacyTargetAndUnresolvedPins (finding 18): a migrated lock keeps
+// an absent target with its existing "unspecified" meaning (never coerced to
+// "all"), and a migrated placed entry lacking pin evidence is represented
+// explicitly as unresolved while newly generated entries carry a pin digest.
+func TestLockV5LegacyTargetAndUnresolvedPins(t *testing.T) {
+	l := fixtureLockV5()
+	l.Target = ""
+	l.Entries = l.Entries[:3] // drop the pi entry, which needs a pi target
+	l.Entries[1].PinDigest = ""
+	l.Entries[1].PinStatus = PinStatusUnresolved
+	data, err := l.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"target"`) {
+		t.Fatalf("absent target was encoded:\n%s", data)
+	}
+	if !strings.Contains(string(data), `"pinStatus": "unresolved"`) {
+		t.Fatalf("unresolved pin status not encoded:\n%s", data)
+	}
+	back, err := DecodeV5(data)
+	if err != nil {
+		t.Fatalf("targetless migrated lock rejected: %v", err)
+	}
+	if back.Target != "" || back.Entries[1].PinStatus != PinStatusUnresolved || back.Entries[1].PinDigest != "" {
+		t.Fatalf("legacy target or unresolved pin altered: %+v", back)
 	}
 }

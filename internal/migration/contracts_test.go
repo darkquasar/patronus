@@ -72,8 +72,11 @@ func TestMappingSetValidationRejections(t *testing.T) {
 		"unknown-policy":           {func(m *MappingSet) { m.Rows[4].OriginPolicy = "guess" }, "guess"},
 		"mcp-with-policy":          {func(m *MappingSet) { m.Rows[2].OriginPolicy = PolicyPreserve }, "fx-hosted"},
 		"target-collision":         {func(m *MappingSet) { m.Rows[4].Package = "fx-engine" }, "fx-engine"},
-		"empty-legacy":             {func(m *MappingSet) { m.Rows[4].Legacy = "" }, "legacy"},
-		"unversioned":              {func(m *MappingSet) { m.Version = 0 }, "version"},
+		// Finding 27: an artifact and a package never share a bare name across rows (I-8).
+		"cross-row-artifact-package-name": {func(m *MappingSet) { m.Rows[4].Package = "fx-hosted" }, "fx-hosted"},
+		"cross-row-package-artifact-name": {func(m *MappingSet) { m.Rows[2].Artifact = "fx-tool" }, "fx-tool"},
+		"empty-legacy":                    {func(m *MappingSet) { m.Rows[4].Legacy = "" }, "legacy"},
+		"unversioned":                     {func(m *MappingSet) { m.Version = 0 }, "version"},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {

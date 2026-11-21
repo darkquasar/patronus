@@ -4,6 +4,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 // fixtureSet is an invented pin set (ADR-0002): digests are sha256 of bytes the
@@ -146,5 +148,140 @@ func TestIntegrityMarkDetectsEditing(t *testing.T) {
 	malformed.Integrity = "md5:abc"
 	if err := ValidateIntegrity(malformed); err == nil {
 		t.Fatal("malformed mark accepted")
+	}
+}
+
+// TestIntegrityRequiresValidUTF8 (finding 4): Go's JSON encoder replaces
+// invalid UTF-8 with U+FFFD, so two distinct accepted byte strings could
+// canonicalize to one mark. Every covered string must be valid UTF-8 before
+// hashing, and a binary-tagged YAML scalar never reaches a textual field.
+func TestIntegrityRequiresValidUTF8(t *testing.T) {
+	a := fixtureSet()
+	a.Pins[0].Member = "eng\xffram"
+	b := fixtureSet()
+	b.Pins[0].Member = "eng\xferam"
+	ma, errA := Integrity(a)
+	mb, errB := Integrity(b)
+	if errA == nil || errB == nil {
+		if ma == mb {
+			t.Fatalf("distinct invalid-UTF-8 members canonicalized to one mark %s", ma)
+		}
+		t.Fatalf("invalid UTF-8 accepted into the canonical encoding: %v %v", errA, errB)
+	}
+	for _, err := range []error{errA, errB} {
+		if !strings.Contains(err.Error(), "UTF-8") || !strings.Contains(err.Error(), "member") {
+			t.Fatalf("error does not name the UTF-8 fault and field: %v", err)
+		}
+	}
+	marked, err := Mark(fixtureSet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	marked.Pins[1].URL = "https://fixture.invalid/\xff"
+	if err := ValidateIntegrity(marked); err == nil || !strings.Contains(err.Error(), "UTF-8") {
+		t.Fatalf("ValidateIntegrity accepted invalid UTF-8: %v", err)
+	}
+	bad := fixtureSet()
+	bad.Identity = "fixture-org/\xff"
+	if err := bad.Validate(); err == nil || !strings.Contains(err.Error(), "UTF-8") {
+		t.Fatalf("Validate accepted invalid UTF-8: %v", err)
+	}
+
+	binary := "encoding: 1\norigin: github\nidentity: fixture-org/engram-fixture\npins:\n  - url: https://fixture.invalid/x\n    member: !!binary ZW5n/w==\n    sha256: sha256:" + strings.Repeat("ab", 32) + "\n    provenance: {method: computed, ref: v1.0.0, retrieved: \"2026-11-20\"}\n"
+	var set PinSet
+	if err := yaml.Unmarshal([]byte(binary), &set); err == nil || !strings.Contains(err.Error(), "binary") {
+		t.Fatalf("binary-tagged scalar accepted into a textual pin field: %v (pins %+v)", err, set.Pins)
+	}
+}
+
+// TestIntegrityMarkNamesAlteredPin (finding 23): the set mark stays the
+// authority, and per-pin diagnostic marks let the failure name the platform
+// (or locator, for a single pin) whose bytes changed, as I-2 and AC-02 ask.
+func TestIntegrityMarkNamesAlteredPin(t *testing.T) {
+	marked, err := Mark(fixtureSet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range marked.Pins {
+		if !ValidDigest(p.Integrity) {
+			t.Fatalf("Mark did not stamp a per-pin diagnostic mark: %+v", p)
+		}
+	}
+	if err := ValidateIntegrity(marked); err != nil {
+		t.Fatalf("marked set rejected: %v", err)
+	}
+	altered := marked
+	altered.Pins = append([]Pin(nil), marked.Pins...)
+	altered.Pins[1].SHA256 = "sha256:" + strings.Repeat("ba", 32)
+	err = ValidateIntegrity(altered)
+	var ie *IntegrityError
+	if err == nil || !errors.As(err, &ie) {
+		t.Fatalf("altered pin accepted: %v", err)
+	}
+	if len(ie.Pins) != 1 || ie.Pins[0] != "darwin/arm64" || !strings.Contains(err.Error(), "darwin/arm64") || strings.Contains(err.Error(), "linux/amd64") {
+		t.Fatalf("error does not name exactly the altered pin: %+v (%v)", ie.Pins, err)
+	}
+	if ie.Identity != marked.Identity {
+		t.Fatalf("error lost the pin set identity: %+v", ie)
+	}
+
+	single, err := Mark(PinSet{Encoding: EncodingVersion, Origin: "github", Identity: "fixture-org/tk-fixture", Pins: []Pin{{
+		URL: "https://fixture.invalid/raw/0123456789abcdef0123456789abcdef01234567/tk", SHA256: "sha256:" + strings.Repeat("aa", 32),
+		Provenance: Provenance{Method: MethodComputed, Ref: "0123456789abcdef0123456789abcdef01234567", Retrieved: "2026-11-20"},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	single.Pins[0].Member = "tk.exe"
+	err = ValidateIntegrity(single)
+	if err == nil || !errors.As(err, &ie) || len(ie.Pins) != 1 || ie.Pins[0] != single.Pins[0].URL || !strings.Contains(err.Error(), single.Pins[0].URL) {
+		t.Fatalf("single altered pin not named by its locator: %v", err)
+	}
+
+	setOnly := marked
+	setOnly.Platforms = append([]string(nil), marked.Platforms...)
+	setOnly.Platforms[0] = "windows/amd64"
+	err = ValidateIntegrity(setOnly)
+	if err == nil || !errors.As(err, &ie) || len(ie.Pins) != 0 {
+		t.Fatalf("set-level edit named a pin: %v", err)
+	}
+
+	forged := marked
+	forged.Pins = append([]Pin(nil), marked.Pins...)
+	forged.Pins[0].Integrity = "sha256:" + strings.Repeat("00", 32)
+	err = ValidateIntegrity(forged)
+	if err == nil || !errors.As(err, &ie) || len(ie.Pins) != 1 || ie.Pins[0] != "linux/amd64" {
+		t.Fatalf("edited per-pin mark under a valid set mark not named: %v", err)
+	}
+	unstamped := fixtureSet()
+	unstamped.Integrity = marked.Integrity
+	err = ValidateIntegrity(unstamped)
+	if err == nil || !errors.As(err, &ie) || !ie.Missing || len(ie.Pins) != 2 {
+		t.Fatalf("pins without diagnostic marks accepted: %v", err)
+	}
+}
+
+// TestIntegrityEncodingV1Golden (finding 31) pins the encoding-v1 mark of the
+// fixture set to the value recorded before this correction batch, so an
+// incompatible encoder change can never stay green by recomputing both sides.
+func TestIntegrityEncodingV1Golden(t *testing.T) {
+	const golden = "sha256:716d7b4ec472a3017eec593be3551949008398e559be2cf6513124794198f25a"
+	mark, err := Integrity(fixtureSet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mark != golden {
+		t.Fatalf("encoding-v1 mark drifted: got %s, want %s", mark, golden)
+	}
+	marked, err := Mark(fixtureSet())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if marked.Integrity != golden {
+		t.Fatalf("Mark stamped %s, want the golden %s", marked.Integrity, golden)
+	}
+	// Per-pin diagnostic marks are derived and never covered by the set mark.
+	if again, err := Integrity(marked); err != nil || again != golden {
+		t.Fatalf("per-pin marks changed the set mark: %s %v", again, err)
 	}
 }

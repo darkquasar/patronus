@@ -10,6 +10,10 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+	"time"
+	"unicode/utf8"
+
+	"gopkg.in/yaml.v3"
 )
 
 // EncodingVersion is the canonical encoding version folded into every
@@ -25,7 +29,13 @@ const (
 	MethodCatalog   = "catalog"          // patronus origin: the published tarball digest from the build
 )
 
-var methods = map[string]bool{MethodChecksums: true, MethodMetadata: true, MethodComputed: true, MethodCatalog: true}
+// methodsByOrigin lists the provenance methods each placed origin can
+// establish (IM-16): github resolves publisher checksums, release metadata or
+// hashes the bytes; patronus pins come from the catalogue build only.
+var methodsByOrigin = map[string]map[string]bool{
+	"github":   {MethodChecksums: true, MethodMetadata: true, MethodComputed: true},
+	"patronus": {MethodCatalog: true},
+}
 
 // PinSet is the generated pin set for one package origin. Integrity is the
 // SHA-256 mark over the canonical encoding of every other field (see
@@ -54,6 +64,11 @@ type Pin struct {
 	SHA256      string       `json:"sha256" yaml:"sha256"`                     // "sha256:" + hex over the download bytes
 	Provenance  Provenance   `json:"provenance" yaml:"provenance"`
 	Attestation *Attestation `json:"attestation,omitempty" yaml:"attestation,omitempty"`
+
+	// Integrity is the per-pin diagnostic mark over this pin's own canonical
+	// encoding (excluding itself). The set mark stays the authority; this
+	// lets an altered set name the pin whose bytes changed (I-2, AC-02).
+	Integrity string `json:"integrity,omitempty" yaml:"integrity,omitempty"`
 }
 
 // Provenance records how and when the digest was established. Retrieved is an
@@ -101,6 +116,9 @@ func ValidDigest(s string) bool {
 // identity, well-formed HTTPS locations and digests, known provenance methods
 // and complete attestation locators.
 func (s PinSet) Validate() error {
+	if err := s.checkUTF8(); err != nil {
+		return err
+	}
 	if s.Encoding != EncodingVersion {
 		return fmt.Errorf("pin set %q: unsupported encoding %d (want %d)", s.Identity, s.Encoding, EncodingVersion)
 	}
@@ -113,34 +131,51 @@ func (s PinSet) Validate() error {
 	if len(s.Pins) == 0 {
 		return fmt.Errorf("pin set %q: no pins", s.Identity)
 	}
+	declared := s.Attestations != nil && s.Attestations.Declared
+	if declared && (s.Attestations.Repository == "" || s.Attestations.Workflow == "") {
+		return fmt.Errorf("pin set %q: a declared attestation names the publisher repository and workflow", s.Identity)
+	}
 	seen := map[string]bool{}
 	for _, p := range s.Pins {
 		if seen[p.Platform] {
 			return fmt.Errorf("pin set %q: duplicate pin for platform %q", s.Identity, p.Platform)
 		}
 		seen[p.Platform] = true
-		if err := p.validate(); err != nil {
+		if err := p.validate(s.Origin); err != nil {
 			return fmt.Errorf("pin set %q: %w", s.Identity, err)
 		}
-		if s.Attestations != nil && s.Attestations.Declared && p.Attestation == nil {
+		switch {
+		case declared && p.Attestation == nil:
 			return fmt.Errorf("pin set %q: attestations are declared but pin %q has no attestation locator", s.Identity, p.URL)
+		case declared && p.Attestation.Repository != s.Attestations.Repository:
+			return fmt.Errorf("pin set %q: pin %q attestation binds repository %q, but the declaration names %q", s.Identity, p.URL, p.Attestation.Repository, s.Attestations.Repository)
+		case declared && p.Attestation.Workflow != s.Attestations.Workflow:
+			return fmt.Errorf("pin set %q: pin %q attestation binds workflow %q, but the declaration names %q", s.Identity, p.URL, p.Attestation.Workflow, s.Attestations.Workflow)
+		case !declared && p.Attestation != nil:
+			return fmt.Errorf("pin set %q: pin %q carries an attestation locator, but the set does not declare attestations; declare them or drop the locator (undeclared packages verify by digest only)", s.Identity, p.URL)
 		}
 	}
 	return nil
 }
 
-func (p Pin) validate() error {
+func (p Pin) validate(origin string) error {
 	if err := httpsURL(p.URL); err != nil {
 		return fmt.Errorf("pin %q: %w", p.Platform, err)
 	}
 	if !ValidDigest(p.SHA256) {
 		return fmt.Errorf("pin %q: digest %q is not sha256:<64 hex>", p.URL, p.SHA256)
 	}
-	if !methods[p.Provenance.Method] {
-		return fmt.Errorf("pin %q: unknown provenance method %q", p.URL, p.Provenance.Method)
+	if !methodsByOrigin[origin][p.Provenance.Method] {
+		return fmt.Errorf("pin %q: provenance method %q is not one the %s origin establishes (%s)", p.URL, p.Provenance.Method, origin, strings.Join(methodNames(origin), ", "))
+	}
+	if origin == "github" && p.Provenance.Ref == "" {
+		return fmt.Errorf("pin %q: github provenance needs the ref (release tag or commit) the pin was resolved at", p.URL)
 	}
 	if p.Provenance.Retrieved == "" {
 		return fmt.Errorf("pin %q: provenance lacks a retrieval date", p.URL)
+	}
+	if !validRetrieved(p.Provenance.Retrieved) {
+		return fmt.Errorf("pin %q: retrieval date %q is not an RFC3339 date or timestamp", p.URL, p.Provenance.Retrieved)
 	}
 	if a := p.Attestation; a != nil {
 		if err := httpsURL(a.BundleURL); err != nil {
@@ -154,6 +189,113 @@ func (p Pin) validate() error {
 		}
 	}
 	return nil
+}
+
+// checkUTF8 requires every covered string to be valid UTF-8. The JSON encoder
+// would otherwise replace invalid bytes with U+FFFD, letting two distinct
+// accepted inputs canonicalize to one integrity mark (I-2).
+func (s PinSet) checkUTF8() error {
+	fields := []struct{ name, value string }{
+		{"origin", s.Origin}, {"identity", s.Identity}, {"integrity", s.Integrity},
+	}
+	for i, p := range s.Platforms {
+		fields = append(fields, struct{ name, value string }{fmt.Sprintf("platforms[%d]", i), p})
+	}
+	if a := s.Attestations; a != nil {
+		fields = append(fields, struct{ name, value string }{"attestations.repository", a.Repository}, struct{ name, value string }{"attestations.workflow", a.Workflow})
+	}
+	for i, p := range s.Pins {
+		prefix := fmt.Sprintf("pins[%d].", i)
+		fields = append(fields,
+			struct{ name, value string }{prefix + "platform", p.Platform},
+			struct{ name, value string }{prefix + "url", p.URL},
+			struct{ name, value string }{prefix + "member", p.Member},
+			struct{ name, value string }{prefix + "sha256", p.SHA256},
+			struct{ name, value string }{prefix + "integrity", p.Integrity},
+			struct{ name, value string }{prefix + "provenance.method", p.Provenance.Method},
+			struct{ name, value string }{prefix + "provenance.ref", p.Provenance.Ref},
+			struct{ name, value string }{prefix + "provenance.retrieved", p.Provenance.Retrieved},
+		)
+		if a := p.Attestation; a != nil {
+			fields = append(fields,
+				struct{ name, value string }{prefix + "attestation.bundleUrl", a.BundleURL},
+				struct{ name, value string }{prefix + "attestation.bundleSha256", a.BundleSHA256},
+				struct{ name, value string }{prefix + "attestation.format", a.Format},
+				struct{ name, value string }{prefix + "attestation.repository", a.Repository},
+				struct{ name, value string }{prefix + "attestation.workflow", a.Workflow},
+			)
+		}
+	}
+	for _, f := range fields {
+		if !utf8.ValidString(f.value) {
+			return fmt.Errorf("pin set %q: field %s is not valid UTF-8 (%q); pin text must be valid UTF-8 so the integrity mark covers its exact bytes", s.Identity, f.name, f.value)
+		}
+	}
+	return nil
+}
+
+type pinSetAlias PinSet
+
+// UnmarshalYAML rejects binary-tagged scalars anywhere in the pin block: a
+// `!!binary` scalar would decode arbitrary bytes into a textual field and
+// bypass the UTF-8 rule the integrity mark relies on.
+func (s *PinSet) UnmarshalYAML(value *yaml.Node) error {
+	if err := rejectBinaryScalars(value, "pins"); err != nil {
+		return err
+	}
+	var a pinSetAlias
+	if err := value.Decode(&a); err != nil {
+		return err
+	}
+	*s = PinSet(a)
+	return nil
+}
+
+func rejectBinaryScalars(n *yaml.Node, path string) error {
+	switch n.Kind {
+	case yaml.ScalarNode:
+		if n.Tag == "!!binary" {
+			return fmt.Errorf("%s: binary-tagged scalar is not accepted for a textual pin field", path)
+		}
+	case yaml.MappingNode:
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if err := rejectBinaryScalars(n.Content[i+1], path+"."+n.Content[i].Value); err != nil {
+				return err
+			}
+		}
+	case yaml.SequenceNode:
+		for i, c := range n.Content {
+			if err := rejectBinaryScalars(c, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
+		}
+	case yaml.DocumentNode, yaml.AliasNode:
+		for _, c := range n.Content {
+			if err := rejectBinaryScalars(c, path); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func methodNames(origin string) []string {
+	var out []string
+	for _, m := range []string{MethodChecksums, MethodMetadata, MethodComputed, MethodCatalog} {
+		if methodsByOrigin[origin][m] {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// validRetrieved accepts an RFC3339 date (2006-01-02) or timestamp.
+func validRetrieved(s string) bool {
+	if _, err := time.Parse("2006-01-02", s); err == nil {
+		return true
+	}
+	_, err := time.Parse(time.RFC3339, s)
+	return err == nil
 }
 
 func httpsURL(raw string) error {
