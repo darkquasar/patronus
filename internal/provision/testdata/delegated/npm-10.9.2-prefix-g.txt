@@ -1,0 +1,1 @@
+/home/fixture/.local/share/npm-global

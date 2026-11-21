@@ -1,0 +1,18 @@
+{
+  "fixture-graph": [
+    {
+      "version": "2.3.4",
+      "requested_version": "2.3.4",
+      "install_path": "/home/fixture/.local/share/mise/installs/fixture-graph/2.3.4",
+      "source": {"type": "mise.toml", "path": "/home/fixture/.config/mise/config.toml"},
+      "installed": true,
+      "active": false
+    },
+    {
+      "version": "1.0.0",
+      "install_path": "/home/fixture/.local/share/mise/installs/fixture-graph/1.0.0",
+      "installed": true,
+      "active": false
+    }
+  ]
+}
