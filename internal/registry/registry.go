@@ -21,6 +21,10 @@ type Catalog struct {
 	Recipes   []RecipeEntry   `json:"recipes"`
 	Profiles  []ProfileEntry  `json:"profiles"`
 	Plugins   []PluginEntry   `json:"plugins"`
+	// Packages holds install-model package entries. Omitted when empty so
+	// current loaders and outputs are unchanged until the hard-cut integration
+	// registers the package loader; ItemNames and Deps do not dispatch over it yet.
+	Packages []PackageEntry `json:"packages,omitempty"`
 }
 
 // Source records where an entry came from. LocalDir is populated by the local

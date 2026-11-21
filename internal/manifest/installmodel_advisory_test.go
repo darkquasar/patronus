@@ -1,0 +1,213 @@
+package manifest
+
+import (
+	"encoding/json"
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/darkquasar/patronus/internal/pins"
+)
+
+const fixtureAdvisoryYAML = `apiVersion: patronus/v4
+family: package
+role: memory
+name: engram-fixture
+version: 1.0.0
+description: invented memory engine
+from:
+  github:
+    repository: fixture-org/engram-fixture
+    release: v1.0.0
+    assets:
+      linux/amd64: engram-fixture-linux-amd64.tar.gz
+    member: engram-fixture
+    attestations:
+      declared: true
+      repository: fixture-org/engram-fixture
+      workflow: .github/workflows/release.yml
+  brew:
+    formula: engram-fixture
+  mise:
+    reference: engram-fixture
+    version: 1.0.0
+prefer: [github, brew, mise]
+platforms: [linux/amd64]
+commands:
+  - name: engram-fixture
+usage: "start the server with {package:engram-fixture:command} serve --port 7331"
+externalWiring:
+  command: "engram-fixture install-mcp"
+  cleanup: "remove the engram-fixture entry from the harness MCP configuration"
+uninstall:
+  brew: "brew uninstall engram-fixture"
+  mise: "mise uninstall engram-fixture"
+`
+
+func fixturePins(t *testing.T) pins.PinSet {
+	t.Helper()
+	set, err := pins.Mark(pins.PinSet{
+		Encoding:  pins.EncodingVersion,
+		Origin:    OriginGithub,
+		Identity:  "fixture-org/engram-fixture",
+		Platforms: []string{"linux/amd64"},
+		Pins: []pins.Pin{{
+			Platform:   "linux/amd64",
+			URL:        "https://fixture.invalid/releases/v1.0.0/engram-fixture-linux-amd64.tar.gz",
+			Member:     "engram-fixture",
+			SHA256:     "sha256:" + strings.Repeat("ab", 32),
+			Provenance: pins.Provenance{Method: pins.MethodChecksums, Ref: "v1.0.0", Retrieved: "2026-11-20"},
+			Attestation: &pins.Attestation{
+				BundleURL:    "https://fixture.invalid/attestations/engram-fixture-linux-amd64.sigstore.json",
+				BundleSHA256: "sha256:" + strings.Repeat("ef", 32),
+				Format:       "sigstore-bundle/v0.3",
+				Repository:   "fixture-org/engram-fixture",
+				Workflow:     ".github/workflows/release.yml",
+			},
+		}},
+		Attestations: &pins.AttestationDeclaration{Declared: true, Repository: "fixture-org/engram-fixture", Workflow: ".github/workflows/release.yml"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return set
+}
+
+// withPins appends a generated pin block to the github origin, the way the
+// authoring resolver writes it.
+func withPins(t *testing.T, src string, set pins.PinSet) string {
+	t.Helper()
+	block, err := yaml.Marshal(map[string]any{"pins": set})
+	if err != nil {
+		t.Fatal(err)
+	}
+	indented := "    " + strings.ReplaceAll(strings.TrimSuffix(string(block), "\n"), "\n", "\n    ") + "\n"
+	return mutateYAML(src, "    member: engram-fixture\n", "    member: engram-fixture\n"+indented)
+}
+
+// TestAdvisoryAndAttestationFieldsRoundTrip: usage, external wiring, uninstall
+// advisories and the attestation locator survive YAML and JSON unchanged, and
+// the generated pin set validates offline inside the manifest.
+func TestAdvisoryAndAttestationFieldsRoundTrip(t *testing.T) {
+	set := fixturePins(t)
+	src := withPins(t, fixtureAdvisoryYAML, set)
+	p, err := DecodePackage([]byte(src))
+	if err != nil {
+		t.Fatalf("DecodePackage: %v\n%s", err, src)
+	}
+	if p.Usage != "start the server with {package:engram-fixture:command} serve --port 7331" {
+		t.Fatalf("usage = %q", p.Usage)
+	}
+	if p.ExternalWiring == nil || p.ExternalWiring.Command != "engram-fixture install-mcp" || !strings.HasPrefix(string(p.ExternalWiring.Cleanup), "remove") {
+		t.Fatalf("externalWiring = %+v", p.ExternalWiring)
+	}
+	if p.Uninstall[OriginBrew] != "brew uninstall engram-fixture" || p.Uninstall[OriginMise] != "mise uninstall engram-fixture" {
+		t.Fatalf("uninstall = %+v", p.Uninstall)
+	}
+	if p.From.Github.Attestations == nil || !p.From.Github.Attestations.Declared || p.From.Github.Attestations.Workflow != ".github/workflows/release.yml" {
+		t.Fatalf("attestation declaration = %+v", p.From.Github.Attestations)
+	}
+	if p.From.Github.Pins == nil || !reflect.DeepEqual(*p.From.Github.Pins, set) {
+		t.Fatalf("pins changed in decode:\n got %+v\nwant %+v", p.From.Github.Pins, set)
+	}
+	loc := p.From.Github.Pins.Pins[0].Attestation
+	if loc.BundleURL == "" || loc.BundleSHA256 != "sha256:"+strings.Repeat("ef", 32) || loc.Format != "sigstore-bundle/v0.3" {
+		t.Fatalf("attestation locator = %+v", loc)
+	}
+
+	out, err := yaml.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := DecodePackage(out)
+	if err != nil {
+		t.Fatalf("yaml round-trip: %v\n%s", err, out)
+	}
+	if !reflect.DeepEqual(again, p) {
+		t.Fatalf("yaml round-trip changed the package:\n%s", out)
+	}
+	js, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Package
+	if err := json.Unmarshal(js, &back); err != nil {
+		t.Fatal(err)
+	}
+	if err := back.Validate(); err != nil {
+		t.Fatalf("json-restored package invalid: %v", err)
+	}
+	if !reflect.DeepEqual(&back, p) {
+		t.Fatalf("json round-trip changed the package:\n%s", js)
+	}
+	for _, want := range []string{`"usage":"start the server`, `"externalWiring":{"command":"engram-fixture install-mcp"`, `"uninstall":{"brew":"brew uninstall engram-fixture"`, `"bundleUrl":"https://fixture.invalid/attestations/`} {
+		if !strings.Contains(string(js), want) {
+			t.Errorf("json lacks %s", want)
+		}
+	}
+}
+
+// TestAdvisoryFieldsRejectExecutableSubstitutions: advisory text is display
+// only. A non-scalar shape, a malformed placeholder, a non-value substitution
+// or a reference to a package the item does not declare is rejected, as is an
+// altered pin digest or a pin set that disagrees with its origin.
+func TestAdvisoryFieldsRejectExecutableSubstitutions(t *testing.T) {
+	set := fixturePins(t)
+	base := withPins(t, fixtureAdvisoryYAML, set)
+	altered := set
+	altered.Pins = append([]pins.Pin(nil), set.Pins...)
+	altered.Pins[0].SHA256 = "sha256:" + strings.Repeat("ba", 32)
+	wrongOrigin := set
+	wrongOrigin.Origin = OriginPatronus
+	wrongOrigin, _ = pins.Mark(wrongOrigin)
+	uncovered := set
+	uncovered.Pins = append([]pins.Pin(nil), set.Pins...)
+	uncovered.Pins[0].Platform = "windows/amd64"
+	uncovered, _ = pins.Mark(uncovered)
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"usage-list", mutateYAML(base, "usage: \"start the server with {package:engram-fixture:command} serve --port 7331\"\n", "usage: [engram-fixture, serve]\n"), "usage"},
+		{"usage-exec-substitution", mutateYAML(base, "{package:engram-fixture:command} serve", "{exec:engram-fixture serve}"), "exec"},
+		{"usage-malformed-reference", mutateYAML(base, "{package:engram-fixture:command} serve", "{package:engram-fixture} serve"), "command reference"},
+		{"usage-foreign-package", mutateYAML(base, "{package:engram-fixture:command} serve", "{package:other-fixture:command} serve"), "other-fixture"},
+		{"usage-unknown-export", mutateYAML(base, "{package:engram-fixture:command} serve", "{package:engram-fixture:command:nope} serve"), "nope"},
+		{"wiring-without-command", mutateYAML(base, "  command: \"engram-fixture install-mcp\"\n", ""), "externalWiring"},
+		{"wiring-command-run-block", mutateYAML(base, "  command: \"engram-fixture install-mcp\"\n", "  command:\n    run: [engram-fixture, install-mcp]\n"), "externalWiring"},
+		{"uninstall-placed-origin", mutateYAML(base, "  brew: \"brew uninstall engram-fixture\"\n", "  github: \"rm engram-fixture\"\n"), "github"},
+		{"uninstall-undeclared-origin", mutateYAML(base, "  brew: \"brew uninstall engram-fixture\"\n", "  npm: \"npm uninstall -g engram-fixture\"\n"), "npm"},
+		{"uninstall-list", mutateYAML(base, "  brew: \"brew uninstall engram-fixture\"\n", "  brew: [brew, uninstall]\n"), "brew"},
+		{"pins-altered-digest", withPins(t, fixtureAdvisoryYAML, altered), "integrity"},
+		{"pins-origin-mismatch", withPins(t, fixtureAdvisoryYAML, wrongOrigin), "patronus"},
+		{"pins-uncovered-platform", withPins(t, fixtureAdvisoryYAML, uncovered), "windows/amd64"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := DecodePackage([]byte(tc.yaml))
+			if err == nil {
+				t.Fatalf("accepted invalid package")
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %q does not name %q", err, tc.want)
+			}
+			if tc.name == "pins-altered-digest" {
+				var ie *pins.IntegrityError
+				if !errors.As(err, &ie) || ie.Identity != "fixture-org/engram-fixture" {
+					t.Fatalf("altered pin digest did not surface a typed IntegrityError naming the pin set: %v", err)
+				}
+			}
+		})
+	}
+	missing := set
+	missing.Integrity = ""
+	_, err := DecodePackage([]byte(withPins(t, fixtureAdvisoryYAML, missing)))
+	var ie *pins.IntegrityError
+	if err == nil || !errors.As(err, &ie) || !ie.Missing {
+		t.Fatalf("pin set without a mark accepted: %v", err)
+	}
+}
