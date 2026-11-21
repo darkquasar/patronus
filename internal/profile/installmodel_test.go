@@ -123,12 +123,15 @@ func TestResolveInstallModelWithoutSchemesAndWarnings(t *testing.T) {
 	overlay.Without = manifest.StringList{"fixture-cli@codex", "fixture-nothing"}
 	overlay.Status = "stub"
 	cat := installModelCatalog([]string{"fixture-skill"}, []string{"fixture-cli"}, core, overlay)
-	cat.Artifacts = append(cat.Artifacts, registry.InstallModelArtifactEntry{Manifest: &manifest.InstallModelArtifact{Artifact: manifest.Artifact{Meta: manifest.Meta{Family: manifest.FamilyArtifact, Name: "file:/invented/fixture-local"}, Type: manifest.TypeSkill}}})
+	// A sourced reference resolves to the catalogue item registered from that
+	// source (a validated bare name), never to an item named after the raw
+	// reference text (F14).
+	cat.Artifacts = append(cat.Artifacts, registry.InstallModelArtifactEntry{Manifest: &manifest.InstallModelArtifact{Artifact: manifest.Artifact{Meta: manifest.Meta{Family: manifest.FamilyArtifact, Name: "fixture-local"}, Type: manifest.TypeSkill}}, Source: registry.Source{LocalDir: "/invented/fixture-local"}})
 	r, err := ResolveInstallModel(cat, "fixture-lean", "codex")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := r.Names(); !reflect.DeepEqual(got, []string{"fixture-skill", "file:/invented/fixture-local"}) {
+	if got := r.Names(); !reflect.DeepEqual(got, []string{"fixture-skill", "fixture-local"}) {
 		t.Fatalf("items = %v", got)
 	}
 	if len(r.Choices) != 0 {
@@ -136,6 +139,9 @@ func TestResolveInstallModelWithoutSchemesAndWarnings(t *testing.T) {
 	}
 	if r.Items[1].Source != "file:/invented/fixture-local" {
 		t.Fatalf("sourced name lost its scheme: %+v", r.Items[1])
+	}
+	if got := r.Sources(); !reflect.DeepEqual(got, map[string]string{"fixture-skill": "registry", "fixture-local": "file:/invented/fixture-local"}) {
+		t.Fatalf("Sources() = %v", got)
 	}
 	for _, want := range []string{`"fixture-missing" not resolvable`, `without "fixture-nothing" matched nothing`, "is a stub"} {
 		if !hasWarning(r.Warnings, want) {

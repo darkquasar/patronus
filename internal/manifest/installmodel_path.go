@@ -71,51 +71,69 @@ func validatePathComponent(seg string) error {
 
 // ValidateInventory checks files and owned directories together: every path
 // passes ValidateRelativePath, no path repeats (also case-insensitively), no
-// file lies beneath another file and no directory is also a file.
+// file lies beneath another file and no directory is also a file. The
+// inventory is a trie keyed by lowercased component, so retained memory is
+// linear in the total path bytes: no per-path prefix set is built.
 func ValidateInventory(files, dirs []string) error {
-	type node struct {
-		spelling string
-		dir      bool
-		explicit bool
-	}
-	nodes := map[string]*node{}
-	add := func(p string, dir bool) error {
-		if err := ValidateRelativePath(p); err != nil {
-			return err
-		}
-		parts := strings.Split(p, "/")
-		for i := range parts {
-			prefix := strings.Join(parts[:i+1], "/")
-			key := strings.ToLower(prefix)
-			last := i == len(parts)-1
-			isDir := !last || dir
-			n, seen := nodes[key]
-			switch {
-			case !seen:
-				nodes[key] = &node{spelling: prefix, dir: isDir, explicit: last}
-			case n.spelling != prefix:
-				return fmt.Errorf("paths %q and %q collide on case-insensitive filesystems", n.spelling, prefix)
-			case !n.dir && isDir:
-				return fmt.Errorf("path %q lies beneath file %q", p, prefix)
-			case n.dir && !isDir:
-				return fmt.Errorf("file %q is also a directory", prefix)
-			case last && n.explicit:
-				return fmt.Errorf("duplicate path %q", p)
-			case last:
-				n.explicit = true
-			}
-		}
-		return nil
-	}
+	root := &inventoryNode{dir: true, children: map[string]*inventoryNode{}}
 	for _, f := range files {
-		if err := add(f, false); err != nil {
+		if err := root.add(f, false); err != nil {
 			return err
 		}
 	}
 	for _, d := range dirs {
-		if err := add(d, true); err != nil {
+		if err := root.add(d, true); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// inventoryNode is one path component of the inventory trie. spelling is the
+// full prefix as first seen (a substring of that path, never a copy); the
+// children map is keyed by the lowercased component.
+type inventoryNode struct {
+	spelling string
+	dir      bool
+	explicit bool
+	children map[string]*inventoryNode
+}
+
+func (n *inventoryNode) add(p string, dir bool) error {
+	if err := ValidateRelativePath(p); err != nil {
+		return err
+	}
+	cur := n
+	start := 0
+	for start <= len(p) {
+		end := strings.IndexByte(p[start:], '/')
+		last := end < 0
+		if last {
+			end = len(p)
+		} else {
+			end += start
+		}
+		prefix := p[:end]
+		isDir := !last || dir
+		key := strings.ToLower(p[start:end])
+		child, seen := cur.children[key]
+		switch {
+		case !seen:
+			child = &inventoryNode{spelling: prefix, dir: isDir, explicit: last, children: map[string]*inventoryNode{}}
+			cur.children[key] = child
+		case child.spelling != prefix:
+			return fmt.Errorf("paths %q and %q collide on case-insensitive filesystems", child.spelling, prefix)
+		case !child.dir && isDir:
+			return fmt.Errorf("path %q lies beneath file %q", p, prefix)
+		case child.dir && !isDir:
+			return fmt.Errorf("file %q is also a directory", prefix)
+		case last && child.explicit:
+			return fmt.Errorf("duplicate path %q", p)
+		case last:
+			child.explicit = true
+		}
+		cur = child
+		start = end + 1
 	}
 	return nil
 }

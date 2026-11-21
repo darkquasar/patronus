@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/darkquasar/patronus/internal/manifest"
 	"github.com/darkquasar/patronus/internal/pins"
 )
 
@@ -188,5 +189,32 @@ func TestPlacedRefusesNonHTTPSRedirectsForPayloadAndBundle(t *testing.T) {
 	placedFixtureError(t, acq, err, StageAttestation, "linux/amd64")
 	if !strings.Contains(err.Error(), "https") {
 		t.Fatalf("bundle redirect refusal not explained: %v", err)
+	}
+}
+
+// TestPlacedRefusesPinSetThatContradictsDeclaration (F05, IM-18): a direct
+// caller cannot bypass the manifest's attestation requirement by pairing a
+// declaration that requires a workflow attestation with a previously marked
+// digest-only pin set. The mismatch is a pins-stage failure before any fetch.
+func TestPlacedRefusesPinSetThatContradictsDeclaration(t *testing.T) {
+	linuxTarGz := placedFixtureTarGz(t, []placedFixtureMember{{"fixture-cli", 0755, 0, "#!/bin/sh\necho attested\n"}})
+	windowsZip := placedFixtureZip(t, "fixture-cli.exe", "MZ attested")
+	pkg, err := manifest.DecodePackage([]byte(placedFixtureAttestedYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	digestOnly, err := pins.Mark(placedFixtureBinaryPins(linuxTarGz, windowsZip))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg.From.Github.Pins = &digestOnly // marked, integrity-valid, but attestations undeclared
+	fetch := &placedFixtureFetcher{bodies: map[string][]byte{digestOnly.Pins[0].URL: linuxTarGz}}
+	acq, err := (&Placed{Fetch: fetch}).Obtain(context.Background(), placedFixtureRequest(*pkg, "github", "linux", "amd64"))
+	placedFixtureError(t, acq, err, StagePins, "")
+	if !strings.Contains(err.Error(), "attestations") {
+		t.Fatalf("error %v does not explain the attestation mismatch", err)
+	}
+	if len(fetch.calls) != 0 {
+		t.Fatalf("mismatched pin set still fetched %v", fetch.calls)
 	}
 }

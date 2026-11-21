@@ -19,7 +19,9 @@ func asPlacedError(err error) (*PlacedError, bool) {
 func TestPlacedObtainsBinaryFromArchiveUnderDeclaredName(t *testing.T) {
 	linuxBin := "#!/bin/sh\necho fixture-cli linux\n"
 	windowsBin := "MZ invented windows bytes"
-	linuxTarGz := placedFixtureTarGz(t, []placedFixtureMember{{"fixture-cli-1.0.0/", 0755, placedFixtureDir, ""}, {"fixture-cli-1.0.0/fixture-cli", 0755, 0, linuxBin}, {"fixture-cli-1.0.0/LICENSE", 0644, 0, "invented"}})
+	// The pinned member is the exact archive path (F07): a docs directory and a
+	// licence travel beside it without influencing the lookup.
+	linuxTarGz := placedFixtureTarGz(t, []placedFixtureMember{{"docs/", 0755, placedFixtureDir, ""}, {"fixture-cli", 0755, 0, linuxBin}, {"docs/LICENSE", 0644, 0, "invented"}})
 	windowsZip := placedFixtureZip(t, "fixture-cli.exe", windowsBin)
 	set := placedFixtureBinaryPins(linuxTarGz, windowsZip)
 	pkg := placedFixturePackage(t, placedFixtureBinaryYAML, set)
@@ -61,18 +63,55 @@ func TestPlacedObtainsRawScriptWithOnePinOnEveryPlatform(t *testing.T) {
 	pkg := placedFixturePackage(t, placedFixtureScriptYAML, set)
 	fetch := &placedFixtureFetcher{bodies: map[string][]byte{url: []byte(script)}}
 	p := &Placed{Fetch: fetch}
-	for _, host := range [][2]string{{"linux", "arm64"}, {"darwin", "arm64"}, {"windows", "amd64"}} {
+	for _, host := range [][2]string{{"linux", "arm64"}, {"darwin", "arm64"}} {
 		acq, err := p.Obtain(context.Background(), placedFixtureRequest(pkg, "github", host[0], host[1]))
 		if err != nil {
 			t.Fatalf("%s/%s: %v", host[0], host[1], err)
 		}
-		want := "tk"
-		if host[0] == "windows" {
-			want = "tk.exe"
-		}
-		if len(acq.Files) != 1 || acq.Files[0].Path != want || string(acq.Files[0].Data) != script || !acq.Files[0].Executable {
+		if len(acq.Files) != 1 || acq.Files[0].Path != "tk" || string(acq.Files[0].Data) != script || !acq.Files[0].Executable {
 			t.Fatalf("%s/%s acquisition = %+v", host[0], host[1], acq.Files)
 		}
+	}
+	// A POSIX shell script is not a Windows executable: the declaration covers
+	// windows, but the pinned bytes cannot run there, so nothing is advertised
+	// as tk.exe (F20).
+	acq, err := p.Obtain(context.Background(), placedFixtureRequest(pkg, "github", "windows", "amd64"))
+	placedFixtureError(t, acq, err, StageDecode, url)
+	if !strings.Contains(err.Error(), "Windows") {
+		t.Fatalf("script on windows not explained: %v", err)
+	}
+}
+
+// TestPlacedBinaryRequiresPlatformExecutableFormat (F20, IM-11): binary
+// placement advertises an executable only when the bytes can run on the
+// host: a PE image on Windows (then named .exe), a non-PE member with
+// executable intent on POSIX. Script bytes on Windows, a PE image on Linux
+// and an archive member without the executable bit are decode failures.
+func TestPlacedBinaryRequiresPlatformExecutableFormat(t *testing.T) {
+	cases := []struct {
+		name    string
+		goos    string
+		linux   []placedFixtureMember
+		windows string
+		want    string
+	}{
+		{"script bytes on windows", "windows", []placedFixtureMember{{"fixture-cli", 0755, 0, "#!/bin/sh\n"}}, "#!/bin/sh\necho not for windows\n", "Windows"},
+		{"pe image on linux", "linux", []placedFixtureMember{{"fixture-cli", 0755, 0, "MZ invented windows bytes"}}, "MZ ok", "Windows"},
+		{"member without executable intent", "linux", []placedFixtureMember{{"fixture-cli", 0644, 0, "#!/bin/sh\necho fixture\n"}}, "MZ ok", "executable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			linuxTarGz := placedFixtureTarGz(t, tc.linux)
+			windowsZip := placedFixtureZip(t, "fixture-cli.exe", tc.windows)
+			set := placedFixtureBinaryPins(linuxTarGz, windowsZip)
+			pkg := placedFixturePackage(t, placedFixtureBinaryYAML, set)
+			fetch := &placedFixtureFetcher{bodies: map[string][]byte{set.Pins[0].URL: linuxTarGz, set.Pins[1].URL: windowsZip}}
+			acq, err := (&Placed{Fetch: fetch}).Obtain(context.Background(), placedFixtureRequest(pkg, "github", tc.goos, "amd64"))
+			placedFixtureError(t, acq, err, StageDecode, "")
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %v does not mention %q", err, tc.want)
+			}
+		})
 	}
 }
 
@@ -213,5 +252,23 @@ func TestDecideReinstallIsZeroFetchOnMatchingDigests(t *testing.T) {
 	}
 	if d := DecideReinstall(nil, nil); d.UpToDate {
 		t.Fatal("no record decided up to date")
+	}
+}
+
+// TestPlacedBinaryMemberIsLookedUpExactly (F07, IM-17): the pinned member path
+// is the only path that yields bytes. An archive that carries a file of the
+// same basename under another directory, but not the pinned path, is a decode
+// failure, never a different file placed under the pin's digest.
+func TestPlacedBinaryMemberIsLookedUpExactly(t *testing.T) {
+	linuxBin := "#!/bin/sh\necho fixture-cli\n"
+	linuxTarGz := placedFixtureTarGz(t, []placedFixtureMember{{"fixture-cli-1.0.0/fixture-cli", 0755, 0, linuxBin}})
+	windowsZip := placedFixtureZip(t, "fixture-cli.exe", "MZ invented windows bytes")
+	set := placedFixtureBinaryPins(linuxTarGz, windowsZip) // pins member "fixture-cli" at the archive root
+	pkg := placedFixturePackage(t, placedFixtureBinaryYAML, set)
+	fetch := &placedFixtureFetcher{bodies: map[string][]byte{set.Pins[0].URL: linuxTarGz, set.Pins[1].URL: windowsZip}}
+	acq, err := (&Placed{Fetch: fetch}).Obtain(context.Background(), placedFixtureRequest(pkg, "github", "linux", "amd64"))
+	placedFixtureError(t, acq, err, StageDecode, "linux/amd64")
+	if !strings.Contains(err.Error(), "fixture-cli") || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("error %v does not name the missing pinned member", err)
 	}
 }

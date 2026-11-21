@@ -136,10 +136,21 @@ func PinIntegrity(p Pin) (string, error) {
 }
 
 // Mark returns a copy of s with Integrity set to its computed mark and every
-// pin stamped with its diagnostic mark.
+// pin stamped with its diagnostic mark. The copy shares no mutable member
+// with s (platforms, pins, attestation locators and the declaration are all
+// copied), so later edits to the input cannot invalidate the marked set.
 func Mark(s PinSet) (PinSet, error) {
+	s.Platforms = append([]string(nil), s.Platforms...)
+	if s.Attestations != nil {
+		declaration := *s.Attestations
+		s.Attestations = &declaration
+	}
 	s.Pins = append([]Pin(nil), s.Pins...)
 	for i := range s.Pins {
+		if s.Pins[i].Attestation != nil {
+			locator := *s.Pins[i].Attestation
+			s.Pins[i].Attestation = &locator
+		}
 		mark, err := PinIntegrity(s.Pins[i])
 		if err != nil {
 			return PinSet{}, err

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -22,17 +23,32 @@ type Selection struct {
 // IsZero reports an absent selection (an empty memory slot).
 func (s Selection) IsZero() bool { return s == Selection{} }
 
-// FlavourTools is the closed set of harness suffixes a `name@tool` item may
+// flavourTools is the closed set of harness suffixes a `name@tool` item may
 // carry. It mirrors the resolver's rule (internal/profile.splitFlavour): any
 // other trailing `@segment`, such as a sourced item's Git revision, stays part
-// of the base name.
-var FlavourTools = map[string]bool{"claude": true, "codex": true, "opencode": true, "pi": true}
+// of the base name. IsFlavourTool and FlavourToolList expose this read-only
+// policy without handing out the map.
+var flavourTools = map[string]bool{"claude": true, "codex": true, "opencode": true, "pi": true}
+
+// IsFlavourTool reports whether name is a harness a `name@tool` flavour may
+// address.
+func IsFlavourTool(name string) bool { return flavourTools[name] }
+
+// FlavourToolList returns the flavour harnesses in sorted order (a copy).
+func FlavourToolList() []string {
+	out := make([]string, 0, len(flavourTools))
+	for name := range flavourTools {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
 
 // SplitFlavour separates a profile item into its base name and optional
-// `@tool` flavour using the FlavourTools rule.
+// `@tool` flavour using the flavour-tool rule.
 func SplitFlavour(item string) (base, flavour string) {
 	i := strings.LastIndexByte(item, '@')
-	if i < 0 || !FlavourTools[item[i+1:]] {
+	if i < 0 || !flavourTools[item[i+1:]] {
 		return item, ""
 	}
 	return item[:i], item[i+1:]

@@ -62,16 +62,35 @@ type InstallModelProfileEntry struct {
 }
 
 // InstallModelCatalog is the standalone catalogue produced from a schema-3
-// index. Catalog lacks slots for the install-model artifact and profile
-// shapes, so they live here additively beside the embedded legacy slots:
-// Artifacts and Profiles (outer) hold the install-model families without
-// loss, Packages and Plugins come from the embedded Catalog, and the embedded
-// Artifacts/Profiles/Recipes stay empty. J decides how dispatch reaches
-// these slots; T4 loads them.
+// index or the local install-model loader: install-model artifacts, packages,
+// install-model profiles and plugins. The legacy catalogue is held as a named
+// field, never embedded, so none of its methods (ItemNames, Deps over
+// artifacts and recipes) are promoted onto this type; the install-model
+// lookups below are the only ones callers compile against. The legacy slots
+// stay empty for catalogues the install-model loader produced; J decides how
+// dispatch reaches them.
 type InstallModelCatalog struct {
-	Catalog
+	Legacy    Catalog                     `json:"legacy,omitzero"`
 	Artifacts []InstallModelArtifactEntry `json:"artifacts"`
+	Packages  []PackageEntry              `json:"packages"`
 	Profiles  []InstallModelProfileEntry  `json:"profiles"`
+	Plugins   []PluginEntry               `json:"plugins"`
+}
+
+// ItemNames lists every installable install-model item (artifacts then
+// packages, each in catalogue order). Profiles and plugins are not requires
+// targets. It is the install-model counterpart of Catalog.ItemNames.
+func (c *InstallModelCatalog) ItemNames() []string { return c.InstallModelNames() }
+
+// Deps reports an install-model item's direct family-qualified requires
+// references and whether the name is a known artifact or package, the
+// install-model counterpart of Catalog.Deps.
+func (c *InstallModelCatalog) Deps(name string) ([]string, bool) {
+	it, ok := c.InstallModelItem(name)
+	if !ok {
+		return nil, false
+	}
+	return append([]string(nil), it.Requires...), true
 }
 
 // LegacyIndexError reports a schema-1/2 index: a stale remote cache that

@@ -59,3 +59,43 @@ func mappingValue(m *yaml.Node, key string) *yaml.Node {
 	}
 	return nil
 }
+
+// stripPins returns the manifest document with every placed origin's `pins`
+// block removed, so the author declaration can be validated on its own: a
+// changed release, platform set or member must regenerate stale pins, not be
+// rejected because of them. The result is decoded, never written.
+func stripPins(doc []byte) ([]byte, error) {
+	var root yaml.Node
+	if err := yaml.Unmarshal(doc, &root); err != nil {
+		return nil, err
+	}
+	if root.Kind != yaml.DocumentNode || len(root.Content) != 1 || root.Content[0].Kind != yaml.MappingNode {
+		return nil, errors.New("manifest is not a single YAML mapping document")
+	}
+	from := mappingValue(root.Content[0], "from")
+	if from == nil || from.Kind != yaml.MappingNode {
+		return doc, nil // the typed decoder reports the missing origins
+	}
+	for i := 0; i+1 < len(from.Content); i += 2 {
+		block := from.Content[i+1]
+		if block.Kind != yaml.MappingNode {
+			continue
+		}
+		for j := 0; j+1 < len(block.Content); j += 2 {
+			if block.Content[j].Value == "pins" {
+				block.Content = append(block.Content[:j], block.Content[j+2:]...)
+				break
+			}
+		}
+	}
+	var out bytes.Buffer
+	enc := yaml.NewEncoder(&out)
+	enc.SetIndent(2)
+	if err := enc.Encode(&root); err != nil {
+		return nil, err
+	}
+	if err := enc.Close(); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}

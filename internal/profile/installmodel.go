@@ -2,6 +2,7 @@ package profile
 
 import (
 	"fmt"
+	"path/filepath"
 	"sort"
 
 	"github.com/darkquasar/patronus/internal/manifest"
@@ -54,6 +55,17 @@ func (r *ResolvedInstallModel) Names() []string {
 	out := make([]string, len(r.Items))
 	for i, it := range r.Items {
 		out[i] = it.Name
+	}
+	return out
+}
+
+// Sources maps each resolved item name to its lock source ("registry" for
+// catalogue names, the exact reference for sourced items), the shape
+// provision.Request.Sources takes.
+func (r *ResolvedInstallModel) Sources() map[string]string {
+	out := make(map[string]string, len(r.Items))
+	for _, it := range r.Items {
+		out[it.Name] = it.Source
 	}
 	return out
 }
@@ -183,28 +195,62 @@ func appendChoice(choices []provision.Choice, c provision.Choice) []provision.Ch
 	return append(choices, c)
 }
 
-// resolveInstallModelItem classifies a base name against the catalogue:
-// bare names by catalogue name, sourced references by their raw text (as
-// Resolve does), keeping the scheme as the lock source.
+// resolveInstallModelItem classifies a base name against the catalogue: bare
+// names by catalogue name; sourced references by the catalogue entry that was
+// registered from that source (its validated manifest name is the item
+// identity, the exact reference stays the lock source).
 func resolveInstallModelItem(cat *registry.InstallModelCatalog, base, slot, origin, profile string) (InstallModelItem, bool) {
 	ref, err := source.Parse(base)
 	if err != nil {
 		return InstallModelItem{}, false
 	}
-	key := ref.Name
-	if ref.Scheme != source.Registry {
-		key = ref.Raw
-	}
-	var fam manifest.Family
-	switch {
-	case cat.FindPackage(key) != nil:
-		fam = manifest.FamilyPackage
-	case cat.FindInstallModelArtifact(key) != nil:
-		fam = manifest.FamilyArtifact
-	default:
+	name, fam, ok := installModelIdentity(cat, ref)
+	if !ok {
 		return InstallModelItem{}, false
 	}
-	return InstallModelItem{Name: base, Slot: slot, Family: fam, Source: ref.LockSource(), Origin: origin, Profile: profile}, true
+	return InstallModelItem{Name: name, Slot: slot, Family: fam, Source: ref.LockSource(), Origin: origin, Profile: profile}, true
+}
+
+// installModelIdentity maps a reference to a catalogue item: a bare name by
+// name; a file: reference by the entry whose local directory is that path; a
+// git:/https: reference by the entry registered under that URL.
+func installModelIdentity(cat *registry.InstallModelCatalog, ref *source.Ref) (string, manifest.Family, bool) {
+	if ref.Scheme == source.Registry {
+		switch {
+		case cat.FindPackage(ref.Name) != nil:
+			return ref.Name, manifest.FamilyPackage, true
+		case cat.FindInstallModelArtifact(ref.Name) != nil:
+			return ref.Name, manifest.FamilyArtifact, true
+		}
+		return "", "", false
+	}
+	matches := func(src registry.Source) bool {
+		if ref.Scheme == source.File {
+			return src.LocalDir != "" && sameLocalPath(src.LocalDir, ref.Path)
+		}
+		return src.TarballURL != "" && src.TarballURL == ref.Raw
+	}
+	for _, p := range cat.Packages {
+		if matches(p.Source) {
+			return p.Manifest.Name, manifest.FamilyPackage, true
+		}
+	}
+	for _, a := range cat.Artifacts {
+		if matches(a.Source) {
+			return a.Manifest.Name, manifest.FamilyArtifact, true
+		}
+	}
+	return "", "", false
+}
+
+// sameLocalPath compares two local paths after cleaning, resolving a relative
+// reference against the working directory.
+func sameLocalPath(have, want string) bool {
+	if filepath.Clean(have) == filepath.Clean(want) {
+		return true
+	}
+	abs, err := filepath.Abs(want)
+	return err == nil && filepath.Clean(have) == abs
 }
 
 func sortedSet(m map[string]bool) []string {

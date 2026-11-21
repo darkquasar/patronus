@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/darkquasar/patronus/internal/manifest"
@@ -43,10 +45,7 @@ type githubAsset struct {
 }
 
 type githubAttestations struct {
-	Attestations []struct {
-		BundleURL string          `json:"bundle_url"`
-		Bundle    json.RawMessage `json:"bundle"`
-	} `json:"attestations"`
+	Attestations []githubAttestationEntry `json:"attestations"`
 }
 
 func (r *resolver) apiHeader() http.Header {
@@ -66,7 +65,7 @@ func (r *resolver) downloadHeader() http.Header {
 	return h
 }
 
-func (r *resolver) resolveGithub(ctx context.Context, pkg *manifest.Package) (pins.PinSet, error) {
+func (r *resolver) resolveGithub(ctx context.Context, pkg *manifest.Package, existing *pins.PinSet) (pins.PinSet, error) {
 	g := pkg.From.Github
 	fail := func(pin, reason string, err error) (pins.PinSet, error) {
 		return pins.PinSet{}, &ResolutionError{Package: pkg.Name, Origin: manifest.OriginGithub, Pin: pin, Reason: reason, Err: err}
@@ -78,7 +77,7 @@ func (r *resolver) resolveGithub(ctx context.Context, pkg *manifest.Package) (pi
 	set := pins.PinSet{Encoding: pins.EncodingVersion, Origin: manifest.OriginGithub, Identity: g.Repository, Platforms: platforms}
 	switch {
 	case g.Path != "":
-		location := r.opts.Endpoints.Raw + "/" + g.Repository + "/" + g.Commit + "/" + g.Path
+		location := r.opts.Endpoints.Raw + "/" + escapeSegments(g.Repository) + "/" + url.PathEscape(g.Commit) + "/" + escapeSegments(g.Path)
 		data, err := r.fetch.FetchWithHeader(ctx, location, r.downloadHeader(), githubAssetLimit)
 		if err != nil {
 			return fail(location, "download repository file", err)
@@ -122,6 +121,11 @@ func (r *resolver) resolveGithub(ctx context.Context, pkg *manifest.Package) (pi
 		switch {
 		case err != nil && declared:
 			return fail(pin.Name(), "declared attestation", err)
+		case err != nil && knownDiscovery(existing, pin.SHA256):
+			// Indeterminate lookup: the discovery recorded earlier for this very
+			// digest stands rather than being erased by a transient failure.
+			discovered = true
+			r.warnf("package %s: could not check publisher attestations for %s: %v; keeping the discovery recorded earlier for this digest", pkg.Name, path.Base(pin.URL), err)
 		case err != nil:
 			r.warnf("package %s: could not check publisher attestations for %s: %v", pkg.Name, path.Base(pin.URL), err)
 		case found && declared:
@@ -143,9 +147,23 @@ func (r *resolver) resolveGithub(ctx context.Context, pkg *manifest.Package) (pi
 	return set, nil
 }
 
+// knownDiscovery reports whether the manifest's current pin set recorded a
+// publisher attestation discovery and still pins this exact digest.
+func knownDiscovery(existing *pins.PinSet, digest string) bool {
+	if existing == nil || existing.Attestations == nil || !existing.Attestations.Discovered {
+		return false
+	}
+	for _, p := range existing.Pins {
+		if p.SHA256 == digest {
+			return true
+		}
+	}
+	return false
+}
+
 // githubRelease fetches the release metadata for the exact tag.
 func (r *resolver) githubRelease(ctx context.Context, repo, tag string) (*githubRelease, error) {
-	location := r.opts.Endpoints.API + "/repos/" + repo + "/releases/tags/" + tag
+	location := r.opts.Endpoints.API + "/repos/" + escapeSegments(repo) + "/releases/tags/" + url.PathEscape(tag)
 	data, err := r.fetch.FetchWithHeader(ctx, location, r.apiHeader(), githubMetadataLimit)
 	if err != nil {
 		return nil, err
@@ -213,7 +231,11 @@ func (r *resolver) githubChecksums(ctx context.Context, repo, tag string, rel *g
 }
 
 // parseChecksums reads "<hex>  <name>", "<hex> *<name>", "SHA256 (<name>) =
-// <hex>" and, for a sidecar named <asset>.sha256, a bare "<hex>".
+// <hex>" and, for a sidecar named <asset>.sha256, a bare "<hex>". The file
+// name is the whole remainder of the line (spaces included). A digest of
+// another algorithm's length (MD5, SHA-1, SHA-384, SHA-512) is not a SHA-256
+// claim and is skipped; a malformed SHA-256 claim is an error, so a publisher
+// typo never becomes a silently computed pin.
 func parseChecksums(fileName string, data []byte) (map[string]string, error) {
 	out := map[string]string{}
 	sidecar := ""
@@ -229,21 +251,19 @@ func parseChecksums(fileName string, data []byte) (map[string]string, error) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		fields := strings.Fields(line)
-		var name, sum string
-		switch {
-		case len(fields) >= 4 && strings.EqualFold(fields[0], "SHA256") && fields[2] == "=":
-			name, sum = strings.Trim(fields[1], "()"), fields[3]
-		case len(fields) >= 2:
-			sum, name = fields[0], strings.TrimPrefix(fields[1], "*")
-		case len(fields) == 1 && sidecar != "":
-			sum, name = fields[0], sidecar
-		default:
+		name, sum, ok := checksumLine(line, sidecar)
+		if !ok {
 			return nil, fmt.Errorf("checksum file %s: unrecognised line %q", fileName, line)
 		}
-		sum = strings.ToLower(strings.TrimPrefix(sum, "sha256:"))
+		if sum == "" {
+			continue // another algorithm, stated explicitly
+		}
+		sum = strings.ToLower(strings.TrimPrefix(strings.ToLower(sum), "sha256:"))
 		if !hexDigestPattern.MatchString(sum) {
-			continue // another algorithm (md5, sha512) or prose: not a sha256 claim
+			if otherDigestPattern.MatchString(sum) {
+				continue // MD5, SHA-1, SHA-384 or SHA-512: not a SHA-256 claim
+			}
+			return nil, fmt.Errorf("checksum file %s: malformed SHA-256 claim %q for %s", fileName, sum, name)
 		}
 		name = path.Base(strings.ReplaceAll(name, "\\", "/"))
 		if prev, ok := out[name]; ok && prev != sum {
@@ -254,8 +274,47 @@ func parseChecksums(fileName string, data []byte) (map[string]string, error) {
 	return out, nil
 }
 
+// otherDigestPattern matches hex digests of the other common lengths.
+var otherDigestPattern = regexp.MustCompile(`^([0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{96}|[0-9a-f]{128})$`)
+
+// checksumLine splits one checksum line into file name and digest text. For
+// a BSD-style line naming another algorithm, sum is "" (skip); ok is false
+// for a line of no recognised shape.
+func checksumLine(line, sidecar string) (name, sum string, ok bool) {
+	if algo, rest, found := strings.Cut(line, " ("); found && strings.Contains(rest, ") = ") {
+		inner, digest, _ := strings.Cut(rest, ") = ")
+		if !strings.EqualFold(strings.TrimSpace(algo), "SHA256") {
+			return inner, "", true
+		}
+		return inner, strings.TrimSpace(digest), true
+	}
+	i := strings.IndexAny(line, " \t")
+	if i < 0 {
+		if sidecar == "" {
+			return "", "", false
+		}
+		return sidecar, line, true
+	}
+	rest := strings.TrimLeft(line[i:], " \t")
+	return strings.TrimPrefix(rest, "*"), line[:i], true
+}
+
+// escapeSegments percent-encodes each slash-separated component of a
+// repository-relative path so reserved characters in a file name travel as
+// data, never as URL syntax.
+func escapeSegments(p string) string {
+	parts := strings.Split(p, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	return strings.Join(parts, "/")
+}
+
+// assetLocation forms the release asset URL from the exact configured names:
+// the repository's two segments, the tag as one path component (a slash in a
+// tag is encoded, as GitHub spells it) and the asset name as one component.
 func (r *resolver) assetLocation(repo, tag, asset string) string {
-	return r.opts.Endpoints.Web + "/" + repo + "/releases/download/" + tag + "/" + asset
+	return r.opts.Endpoints.Web + "/" + escapeSegments(repo) + "/releases/download/" + url.PathEscape(tag) + "/" + url.PathEscape(asset)
 }
 
 // githubAssetPin resolves one asset's digest by the IM-16 chain and records
@@ -292,57 +351,100 @@ func (r *resolver) githubAssetPin(ctx context.Context, g *manifest.GithubOrigin,
 	return pin, nil
 }
 
-// githubAttestation queries the attestations API for the pin's digest. For a
-// declared attestation it fetches the bundle through the hardened transport,
-// records its locator and verifies it against the declared identity before it
-// is pinned. For an undeclared package it only reports discovery.
-func (r *resolver) githubAttestation(ctx context.Context, g *manifest.GithubOrigin, pin *pins.Pin, declared bool) (bool, *pins.Attestation, error) {
-	location := r.opts.Endpoints.API + "/repos/" + g.Repository + "/attestations/" + pin.SHA256
-	data, err := r.fetch.FetchWithHeader(ctx, location, r.apiHeader(), githubMetadataLimit)
-	if err != nil {
-		if strings.Contains(err.Error(), "status 404") {
-			return false, nil, nil
+// Attestations API paging: GitHub returns at most githubAttestationPageSize
+// entries per page; the listing is read page by page until a short page, and
+// a digest with more than githubAttestationMaxPages pages is refused rather
+// than treated as exhaustively read.
+const (
+	githubAttestationPageSize = 100
+	githubAttestationMaxPages = 10
+)
+
+// githubAttestationEntry is one entry of the attestations API: a durable
+// bundle_url and/or an inline bundle.
+type githubAttestationEntry struct {
+	BundleURL string          `json:"bundle_url"`
+	Bundle    json.RawMessage `json:"bundle"`
+}
+
+// githubAttestationEntries reads every page of the attestations listing for a
+// digest. A 404 is an empty listing; any other failure is returned so the
+// caller treats the lookup as indeterminate rather than empty.
+func (r *resolver) githubAttestationEntries(ctx context.Context, repo, digest string) ([]githubAttestationEntry, error) {
+	var out []githubAttestationEntry
+	for page := 1; ; page++ {
+		if page > githubAttestationMaxPages {
+			return nil, fmt.Errorf("attestations listing for %s exceeds %d pages of %d; refusing to treat a partial listing as complete", digest, githubAttestationMaxPages, githubAttestationPageSize)
 		}
+		location := r.opts.Endpoints.API + "/repos/" + escapeSegments(repo) + "/attestations/" + url.PathEscape(digest) + "?per_page=" + strconv.Itoa(githubAttestationPageSize) + "&page=" + strconv.Itoa(page)
+		data, err := r.fetch.FetchWithHeader(ctx, location, r.apiHeader(), githubMetadataLimit)
+		if err != nil {
+			if page == 1 && strings.Contains(err.Error(), "status 404") {
+				return nil, nil
+			}
+			return nil, err
+		}
+		var resp githubAttestations
+		if err := json.Unmarshal(data, &resp); err != nil {
+			return nil, fmt.Errorf("attestations metadata (page %d): %w", page, err)
+		}
+		out = append(out, resp.Attestations...)
+		if len(resp.Attestations) < githubAttestationPageSize {
+			return out, nil
+		}
+	}
+}
+
+// githubAttestation queries the attestations API for the pin's digest,
+// through every page. For a declared attestation it fetches each entry's
+// bundle through the hardened transport, records its locator and verifies it
+// against the declared identity before it is pinned. An entry that only
+// inlines its bundle has no durable location to pin; it is never silently
+// skipped: the diagnostic names it when no other entry verifies. For an
+// undeclared package it only reports discovery.
+func (r *resolver) githubAttestation(ctx context.Context, g *manifest.GithubOrigin, pin *pins.Pin, declared bool) (bool, *pins.Attestation, error) {
+	entries, err := r.githubAttestationEntries(ctx, g.Repository, pin.SHA256)
+	if err != nil {
 		return false, nil, err
 	}
-	var resp githubAttestations
-	if err := json.Unmarshal(data, &resp); err != nil {
-		return false, nil, fmt.Errorf("attestations metadata: %w", err)
-	}
-	if len(resp.Attestations) == 0 {
+	if len(entries) == 0 {
 		return false, nil, nil
 	}
 	if !declared {
 		return true, nil, nil
 	}
-	var lastErr error
-	for _, entry := range resp.Attestations {
+	var reasons []string
+	inlineOnly := 0
+	for i, entry := range entries {
 		if entry.BundleURL == "" {
-			lastErr = errors.New("attestation entry carries no bundle_url to pin")
+			inlineOnly++
 			continue
 		}
 		if err := pins.ValidLocation(entry.BundleURL); err != nil {
-			lastErr = err
+			reasons = append(reasons, fmt.Sprintf("entry %d: %v", i+1, err))
 			continue
 		}
 		bundle, err := r.fetch.FetchWithHeader(ctx, entry.BundleURL, r.downloadHeader(), githubBundleLimit)
 		if err != nil {
-			lastErr = err
+			reasons = append(reasons, fmt.Sprintf("entry %d: %v", i+1, err))
 			continue
 		}
 		var header struct {
 			MediaType string `json:"mediaType"`
 		}
 		if err := json.Unmarshal(bundle, &header); err != nil || header.MediaType == "" {
-			lastErr = fmt.Errorf("bundle at %s has no mediaType", entry.BundleURL)
+			reasons = append(reasons, fmt.Sprintf("entry %d: bundle at %s has no mediaType", i+1, entry.BundleURL))
 			continue
 		}
 		locator := &pins.Attestation{BundleURL: entry.BundleURL, BundleSHA256: pins.Sum(bundle), Format: header.MediaType, Repository: g.Attestations.Repository, Workflow: g.Attestations.Workflow}
 		if _, err := r.attest.Verify(bundle, pin.SHA256, *locator); err != nil {
-			lastErr = err
+			reasons = append(reasons, fmt.Sprintf("entry %d: %v", i+1, err))
 			continue
 		}
 		return true, locator, nil
 	}
-	return true, nil, fmt.Errorf("no published attestation verifies for %s %s: %w", g.Attestations.Repository, g.Attestations.Workflow, lastErr)
+	if inlineOnly > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d inline-only entries (a bundle without bundle_url) were not considered; Patronus pins a bundle only at a durable location it can re-fetch and re-verify", inlineOnly))
+	}
+	return true, nil, fmt.Errorf("no published attestation verifies for %s %s among %d listed: %s", g.Attestations.Repository, g.Attestations.Workflow, len(entries), strings.Join(reasons, "; "))
 }

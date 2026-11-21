@@ -36,6 +36,8 @@ var PlacedLimits = archive.Limits{
 	ExpandedBytes:   packagebundle.DefaultLimits.ExpandedBytes,
 	FileBytes:       32 << 20,
 	Entries:         packagebundle.DefaultLimits.Entries,
+	PathBytes:       packagebundle.DefaultLimits.PathBytes,
+	Components:      packagebundle.DefaultLimits.Components,
 }
 
 // PlacedBundleLimit bounds an attestation bundle download.
@@ -100,7 +102,7 @@ func (e *DigestMismatchError) Error() string {
 func PlatformBlock(pkg *manifest.Package, goos, goarch string) *diff.Block {
 	platform := goos + "/" + goarch
 	if _, _, err := manifest.ParsePlatform(platform); err != nil || goarch == "" {
-		return &diff.Block{Reason: diff.BlockPlatform, Detail: fmt.Sprintf("package %s: host platform %s is not one Patronus supports (%s)", pkg.Name, platform, strings.Join(manifest.SupportedPlatforms, ", ")), Tried: append([]string(nil), pkg.Platforms...)}
+		return &diff.Block{Reason: diff.BlockPlatform, Detail: fmt.Sprintf("package %s: host platform %s is not one Patronus supports (%s)", pkg.Name, platform, strings.Join(manifest.PlatformList(), ", ")), Tried: append([]string(nil), pkg.Platforms...)}
 	}
 	for _, declared := range pkg.Platforms {
 		if manifest.PlatformCovers(declared, platform) {
@@ -150,6 +152,13 @@ func (p *Placed) Obtain(ctx context.Context, req ObtainRequest) (Acquired, error
 			pin = ie.Pins[0]
 		}
 		return fail(pin, StageIntegrity, err)
+	}
+	// The selected set must be the one this declaration generated: platforms,
+	// members, refs and the attestation policy (IM-18) are checked through the
+	// publication validator before any fetch, so a caller cannot pair a
+	// digest-only set with a declaration that requires attestations.
+	if err := pkg.ValidatePublished(); err != nil {
+		return fail("", StagePins, fmt.Errorf("pins do not match the package declaration: %w", err))
 	}
 	pin, err := pins.ForPlatform(*set, platform)
 	if err != nil {
@@ -226,6 +235,7 @@ func (p *Placed) decodeBinary(pkg *manifest.Package, pin pins.Pin, data []byte, 
 		return nil, fmt.Errorf("binary placement exports exactly one command, got %d", len(pkg.Commands))
 	}
 	var content []byte
+	executable := true // a raw repository file carries no mode; the command declaration is its intent
 	if raw {
 		if int64(len(data)) > limits.FileBytes {
 			return nil, fmt.Errorf("file exceeds the %d byte ceiling", limits.FileBytes)
@@ -236,17 +246,41 @@ func (p *Placed) decodeBinary(pkg *manifest.Package, pin pins.Pin, data []byte, 
 		if format == "" {
 			return nil, fmt.Errorf("pin %s names member %q but %s is not a tar.gz, tgz or zip archive", pin.Name(), pin.Member, pin.URL)
 		}
-		var err error
-		content, err = archive.ExtractFileBounded(bytes.NewReader(data), format, pin.Member, limits)
+		m, err := archive.ExtractMemberBounded(bytes.NewReader(data), format, pin.Member, limits)
 		if err != nil {
 			return nil, err
 		}
+		content, executable = m.Data, m.Executable
 	}
 	name := pkg.Commands[0].Name
+	if err := checkExecutableFormat(name, content, executable, goos); err != nil {
+		return nil, err
+	}
 	if goos == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
 		name += ".exe"
 	}
 	return []File{{Path: name, SHA256: pins.Sum(content), Executable: true, Data: content}}, nil
+}
+
+// isPEImage reports the Windows executable (MZ) header.
+func isPEImage(content []byte) bool {
+	return len(content) >= 2 && content[0] == 'M' && content[1] == 'Z'
+}
+
+// checkExecutableFormat refuses to advertise bytes as a command the host
+// cannot run (IM-11): Windows needs a PE image (only then is .exe appended);
+// a POSIX host refuses a PE image and an archive member that carries no
+// executable intent.
+func checkExecutableFormat(name string, content []byte, executable bool, goos string) error {
+	switch {
+	case goos == "windows" && !isPEImage(content):
+		return fmt.Errorf("command %s: the pinned bytes are not a Windows executable (no PE header), so nothing is advertised as %s.exe; the declaration covers windows with an incompatible asset", name, name)
+	case goos != "windows" && isPEImage(content):
+		return fmt.Errorf("command %s: the pinned bytes are a Windows executable (PE image), which cannot run on %s", name, goos)
+	case goos != "windows" && !executable:
+		return fmt.Errorf("command %s: the archive member carries no executable intent (no execute bit), so it is not advertised as a command", name)
+	}
+	return nil
 }
 
 // decodeTree yields the complete inventory with executable intent: the
@@ -257,10 +291,10 @@ func (p *Placed) decodeTree(pkg *manifest.Package, origin string, pin pins.Pin, 
 		return nil, fmt.Errorf("tree placement takes the whole archive; pin %s names member %q", pin.Name(), pin.Member)
 	}
 	var files []File
+	var dirs []string // explicit directory entries of an ordinary tree, validated with the files
 	switch origin {
 	case manifest.OriginPatronus:
-		kitLimits := packagebundle.DefaultLimits
-		b, err := packagebundle.DecodeVerified(bytes.NewReader(data), kitLimits)
+		b, err := packagebundle.DecodeVerified(bytes.NewReader(data), kitLimitsFrom(limits))
 		if err != nil {
 			return nil, fmt.Errorf("first-party package: %w", err)
 		}
@@ -279,10 +313,11 @@ func (p *Placed) decodeTree(pkg *manifest.Package, origin string, pin pins.Pin, 
 		if format == "" {
 			return nil, fmt.Errorf("tree payload %s is not a tar.gz, tgz or zip archive", pin.URL)
 		}
-		members, err := archive.ExtractAllBounded(bytes.NewReader(data), format, limits)
+		members, archiveDirs, err := archive.ExtractTreeBounded(bytes.NewReader(data), format, treeLimitsFrom(limits))
 		if err != nil {
 			return nil, err
 		}
+		dirs = archiveDirs
 		for _, m := range members {
 			files = append(files, File{Path: m.Path, SHA256: pins.Sum(m.Data), Executable: m.Executable, Data: m.Data})
 		}
@@ -296,13 +331,50 @@ func (p *Placed) decodeTree(pkg *manifest.Package, origin string, pin pins.Pin, 
 		paths = append(paths, f.Path)
 		present[f.Path] = true
 	}
-	if err := manifest.ValidateInventory(paths, nil); err != nil {
+	if err := manifest.ValidateInventory(paths, dirs); err != nil {
 		return nil, fmt.Errorf("tree inventory: %w", err)
+	}
+	executable := make(map[string]bool, len(files))
+	for _, f := range files {
+		executable[f.Path] = f.Executable
 	}
 	for _, c := range pkg.Commands {
 		if !present[c.Path] {
 			return nil, fmt.Errorf("tree payload lacks the export %q at %q", c.Name, c.Path)
 		}
+		if goos != "windows" && !executable[c.Path] {
+			return nil, fmt.Errorf("tree export %q at %q carries no executable intent (no execute bit), so it is not advertised as a command", c.Name, c.Path)
+		}
 	}
 	return files, nil
+}
+
+// kitLimitsFrom maps the caller's archive ceilings onto the first-party kit
+// decoder: every bound is the tighter of the caller's and the kit format's.
+func kitLimitsFrom(l archive.Limits) packagebundle.Limits {
+	d := packagebundle.DefaultLimits
+	out := packagebundle.Limits{
+		CompressedBytes: min(l.CompressedBytes, d.CompressedBytes),
+		ExpandedBytes:   min(l.ExpandedBytes, d.ExpandedBytes),
+		FileBytes:       min(l.FileBytes, d.FileBytes),
+		DecodedBytes:    min(l.DecodedBytes, d.DecodedBytes),
+		Entries:         min(l.Entries, d.Entries),
+		Components:      d.Components,
+		PathBytes:       d.PathBytes,
+	}
+	if l.Components > 0 {
+		out.Components = min(l.Components, d.Components)
+	}
+	if l.PathBytes > 0 {
+		out.PathBytes = min(l.PathBytes, d.PathBytes)
+	}
+	return out
+}
+
+// treeLimitsFrom bounds an ordinary tree by the caller's ceilings with the
+// member allowance capped at the directory-package file ceiling: the 32 MiB
+// executable allowance belongs to binary placement only.
+func treeLimitsFrom(l archive.Limits) archive.Limits {
+	l.FileBytes = min(l.FileBytes, packagebundle.DefaultLimits.FileBytes)
+	return l
 }

@@ -26,10 +26,11 @@ func TestLockSelectionFillsInstallModelLockEntries(t *testing.T) {
 	cli := manifest.Package{Meta: manifest.Meta{Family: manifest.FamilyPackage, Name: "fixture-cli"}, From: manifest.From{Brew: &manifest.BrewOrigin{Formula: "fixture-cli"}}, Platforms: []string{"linux"}}
 	hook := &manifest.InstallModelArtifact{Artifact: manifest.Artifact{Meta: manifest.Meta{Family: manifest.FamilyArtifact, Name: "fixture-hook", Requires: []string{"package:fixture-scan", "package:fixture-cli"}}, Type: manifest.TypeHook}}
 	cat := &registry.InstallModelCatalog{
-		Catalog:   registry.Catalog{Packages: []registry.PackageEntry{{Manifest: &scan}, {Manifest: &cli}}},
+		Packages:  []registry.PackageEntry{{Manifest: &scan}, {Manifest: &cli}},
 		Artifacts: []registry.InstallModelArtifactEntry{{Manifest: hook}},
 	}
-	plan, err := provision.Prepare(cat, provision.Request{Target: "claude", Scope: provision.ScopeProject, Platform: "linux/amd64", Seeds: []string{"fixture-hook"}})
+	writable := true
+	plan, err := provision.Prepare(cat, provision.Request{Target: "claude", Scope: provision.ScopeProject, Platform: "linux/amd64", Seeds: []string{"fixture-hook"}, Present: func(string) bool { return true }, GlobalWritable: &writable})
 	if err != nil {
 		t.Fatal(err)
 	}

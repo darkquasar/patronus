@@ -95,8 +95,8 @@ func TestLoadInstallModelAcceptsInventedCatalogue(t *testing.T) {
 	if got := names(len(cat.Profiles), func(i int) string { return cat.Profiles[i].Manifest.Name }); !reflect.DeepEqual(got, []string{"fixture-core", "fixture-full"}) {
 		t.Fatalf("profiles = %v", got)
 	}
-	if len(cat.Plugins) != 1 || cat.Plugins[0].Manifest.Name != "fixture-plugin" || len(cat.Recipes) != 0 || len(cat.Catalog.Artifacts) != 0 || len(cat.Catalog.Profiles) != 0 {
-		t.Fatalf("plugins/legacy slots: %+v", cat.Catalog)
+	if len(cat.Plugins) != 1 || cat.Plugins[0].Manifest.Name != "fixture-plugin" || len(cat.Legacy.Recipes) != 0 || len(cat.Legacy.Artifacts) != 0 || len(cat.Legacy.Profiles) != 0 || len(cat.Legacy.Packages) != 0 {
+		t.Fatalf("plugins/legacy slots: %+v", cat.Legacy)
 	}
 	abs, _ := filepath.Abs(installModelFixtureRoot)
 	if cat.Artifacts[0].Source.LocalDir != filepath.Join(abs, "artifacts", "mcp", "fixture-cli-mcp") || cat.Packages[0].Source.LocalDir != filepath.Join(abs, "packages", "fixture-cli") || cat.Profiles[0].Source.LocalDir != filepath.Join(abs, "profiles") || cat.Plugins[0].Source.LocalDir != filepath.Join(abs, "plugins") {
@@ -118,6 +118,15 @@ func TestLoadInstallModelAcceptsInventedCatalogue(t *testing.T) {
 	}
 	if got := cat.InstallModelNames(); !reflect.DeepEqual(got, []string{"fixture-cli-mcp", "fixture-guard", "fixture-skill", "fixture-cli", "fixture-kit", "fixture-scan"}) {
 		t.Fatalf("InstallModelNames = %v", got)
+	}
+	if got := cat.ItemNames(); !reflect.DeepEqual(got, cat.InstallModelNames()) {
+		t.Fatalf("ItemNames = %v", got)
+	}
+	if deps, ok := cat.Deps("fixture-cli"); !ok || !reflect.DeepEqual(deps, []string{"package:fixture-scan"}) {
+		t.Fatalf("Deps(fixture-cli) = %v %v", deps, ok)
+	}
+	if _, ok := cat.Deps("fixture-core"); ok {
+		t.Fatal("Deps resolves a profile")
 	}
 	closure, err := requires.ExpandInstallModel([]string{"fixture-skill", "fixture-guard", "fixture-kit"}, cat.InstallModelItem)
 	if err != nil {
@@ -210,25 +219,33 @@ func TestLoadInstallModelRejectsInvalidCatalogues(t *testing.T) {
 			installModelEdit(t, root, "artifacts/mcp/fixture-cli-mcp/patronus.yaml", "{package:fixture-cli:command:fixture-cli-mcp}", "{package:fixture-cli:command:fixture-nope}")
 		}, []string{"fixture-cli-mcp", "fixture-nope"}},
 		"default-export-on-commandless-package": {func(t *testing.T, root string) {
-			installModelEdit(t, root, "packages/fixture-kit/patronus.yaml", "suggests: [fixture-runtime]\n", "suggests: [fixture-runtime]\nusage: \"see {package:fixture-scan:command}\"\nrequires: [package:fixture-scan]\n")
-			installModelEdit(t, root, "packages/fixture-scan/patronus.yaml", "commands:\n  - name: fixture-scan\n", "")
+			// fixture-kit is a valid tree package that exports no command; an
+			// artifact with a matching edge names its default command. Every
+			// other manifest stays valid, so the only fault is this reference.
 			installModelEdit(t, root, "artifacts/hooks/fixture-guard/patronus.yaml", "requires: [package:fixture-scan]", "requires: [package:fixture-kit]")
-		}, []string{"fixture-scan", "command"}},
+			installModelEdit(t, root, "artifacts/hooks/fixture-guard/patronus.yaml", "{package:fixture-scan:command}", "{package:fixture-kit:command}")
+		}, []string{"artifact fixture-guard", "{package:fixture-kit:command}", "fixture-kit", "exports no command"}},
 		"profile-extends-unknown": {func(t *testing.T, root string) {
 			installModelEdit(t, root, "profiles/fixture-full.yaml", "extends: fixture-core", "extends: fixture-nope")
 		}, []string{"fixture-full", "fixture-nope"}},
 		"profile-origin-undeclared": {func(t *testing.T, root string) {
 			installModelEdit(t, root, "profiles/fixture-full.yaml", "{name: fixture-cli@codex, origin: brew}", "{name: fixture-cli@codex, origin: uv}")
 		}, []string{"fixture-full", "uv", "npm, brew, mise"}},
+		"profile-origin-on-unknown-name": {func(t *testing.T, root string) {
+			installModelEdit(t, root, "profiles/fixture-full.yaml", "{name: fixture-cli@codex, origin: brew}", "{name: fixture-nope@codex, origin: brew}")
+		}, []string{"fixture-full", "fixture-nope", "origin"}},
+		"profile-origin-on-plugin": {func(t *testing.T, root string) {
+			installModelEdit(t, root, "profiles/fixture-full.yaml", "{name: fixture-cli@codex, origin: brew}", "{name: fixture-plugin, origin: brew}")
+		}, []string{"fixture-full", "fixture-plugin", "origin"}},
 		"profile-origin-on-artifact": {func(t *testing.T, root string) {
 			installModelEdit(t, root, "profiles/fixture-core.yaml", "capabilities: [fixture-skill]", "capabilities: [{name: fixture-skill, origin: npm}]")
 		}, []string{"fixture-core", "fixture-skill", "artifact"}},
-		"build-descriptor-is-not-a-manifest": {func(t *testing.T, root string) {
-			installModelWrite(t, root, "packages/fixture-descriptor-only/package.yaml", "schemaVersion: 1\nname: fixture-descriptor-only\nversion: 1.0.0\n")
-			// A directory with only a build descriptor is skipped; make the
-			// catalogue invalid some other way to prove this case ran.
-			installModelEdit(t, root, "plugins/fixture-plugin.yaml", "version: 1.0.0\n", "")
-		}, []string{"fixture-plugin", "version"}},
+		"duplicate-profile-name": {func(t *testing.T, root string) {
+			installModelWrite(t, root, "profiles/fixture-dup.yaml", "apiVersion: patronus/v2\nfamily: profile\nrole: lifecycle\nname: fixture-core\nversion: 1.1.0\nsummary: invented duplicate\nlayers:\n  capabilities: [fixture-skill]\n")
+		}, []string{"fixture-core", "profiles/fixture-core.yaml", "profiles/fixture-dup.yaml"}},
+		"duplicate-plugin-name": {func(t *testing.T, root string) {
+			installModelWrite(t, root, "plugins/fixture-dup.yaml", "apiVersion: patronus/v2\nfamily: plugin\nname: fixture-plugin\nversion: 1.1.0\ndescription: invented duplicate\n")
+		}, []string{"fixture-plugin", "plugins/fixture-plugin.yaml", "plugins/fixture-dup.yaml"}},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -260,5 +277,54 @@ func TestLoadInstallModelHonoursContext(t *testing.T) {
 	cancel()
 	if _, err := LoadInstallModel(ctx, installModelFixtureRoot); !errors.Is(err, context.Canceled) {
 		t.Fatalf("want context.Canceled, got %v", err)
+	}
+}
+
+// TestLoadInstallModelRequiresReadableRoot (F18): a missing or unreadable
+// catalogue root is an error naming it, never an empty catalogue; a
+// discovery failure inside the tree propagates instead of being read as an
+// empty section.
+func TestLoadInstallModelRequiresReadableRoot(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	_, err := LoadInstallModel(context.Background(), missing)
+	if err == nil || !errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("missing root: %v", err)
+	}
+	file := filepath.Join(t.TempDir(), "root.yaml")
+	if err := os.WriteFile(file, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadInstallModel(context.Background(), file); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("file as root: %v", err)
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("permission probes are meaningless as root")
+	}
+	root := installModelCopy(t)
+	sealed := filepath.Join(root, "packages")
+	if err := os.Chmod(sealed, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(sealed, 0o755) })
+	if _, err := LoadInstallModel(context.Background(), root); err == nil || !errors.Is(err, fs.ErrPermission) {
+		t.Fatalf("unreadable section read as empty: %v", err)
+	}
+}
+
+// TestLoadInstallModelSkipsBuildDescriptorOnlyDirectories (F25): a package
+// directory holding only a build descriptor (package.yaml) is not an
+// installable; the otherwise valid catalogue loads and lists no such package.
+func TestLoadInstallModelSkipsBuildDescriptorOnlyDirectories(t *testing.T) {
+	root := installModelCopy(t)
+	installModelWrite(t, root, "packages/fixture-descriptor-only/package.yaml", "schemaVersion: 1\nname: fixture-descriptor-only\nversion: 1.0.0\n")
+	cat, err := LoadInstallModel(context.Background(), root)
+	if err != nil {
+		t.Fatalf("descriptor-only directory broke the load: %v", err)
+	}
+	if cat.FindPackage("fixture-descriptor-only") != nil {
+		t.Fatal("a build descriptor was loaded as a package")
+	}
+	if got := len(cat.Packages); got != 3 {
+		t.Fatalf("packages = %d, want the fixture's 3", got)
 	}
 }

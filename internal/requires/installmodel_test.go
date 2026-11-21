@@ -141,3 +141,22 @@ func TestLegacyExpandAndValidateUnchanged(t *testing.T) {
 		t.Fatalf("legacy Validate changed: %v", err)
 	}
 }
+
+// TestExpandInstallModelExcludingDiagnosesRequiredExclusion (F13): an excluded
+// name is dropped from the seeds and never reached through an edge; an edge
+// from a retained item to an excluded one is a typed fault.
+func TestExpandInstallModelExcludingDiagnosesRequiredExclusion(t *testing.T) {
+	items := installModelItems(fixtureInstallModelGraph())
+	got, err := ExpandInstallModelExcluding([]string{"fixture-skill", "fixture-lone"}, []string{"fixture-lone"}, items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"fixture-scan", "fixture-cli", "fixture-mcp", "fixture-skill"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("closure = %v, want %v", got, want)
+	}
+	_, err = ExpandInstallModelExcluding([]string{"fixture-skill"}, []string{"fixture-scan"}, items)
+	var ge *InstallModelError
+	if !errors.As(err, &ge) || ge.Reason != ReasonExcluded || ge.Item != "fixture-cli" || !strings.Contains(err.Error(), "fixture-scan") || !strings.Contains(err.Error(), "exclud") {
+		t.Fatalf("excluded dependency fault = %v", err)
+	}
+}

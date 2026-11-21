@@ -13,12 +13,37 @@ import (
 	"strings"
 )
 
+// Format ceilings for every member path, shared with the directory package
+// format: a longer or deeper name is refused before any inventory work.
+const (
+	MaxPathBytes      = 512
+	MaxPathComponents = 16
+)
+
 // Limits bounds acquisition and decoding, including unselected members and tar
 // metadata headers. Callers choose their delivery policy; this package owns no
-// installer state or package policy.
+// installer state or package policy. PathBytes and Components bound each
+// member path; zero means the format ceiling and a value may only tighten it.
 type Limits struct {
 	CompressedBytes, DecodedBytes, ExpandedBytes, FileBytes int64
 	Entries                                                 int
+	PathBytes, Components                                   int
+}
+
+// pathCeilings resolves the effective path bounds, rejecting values above
+// the format ceilings.
+func (l Limits) pathCeilings() (pathBytes, components int, err error) {
+	pathBytes, components = l.PathBytes, l.Components
+	if pathBytes == 0 {
+		pathBytes = MaxPathBytes
+	}
+	if components == 0 {
+		components = MaxPathComponents
+	}
+	if pathBytes < 0 || pathBytes > MaxPathBytes || components < 0 || components > MaxPathComponents {
+		return 0, 0, fmt.Errorf("archive: invalid path limits")
+	}
+	return pathBytes, components, nil
 }
 
 // ReadBounded refuses oversized input before allocating beyond limit+1 bytes.
@@ -45,9 +70,27 @@ type Member struct {
 	Executable bool
 }
 
-// ExtractFileBounded retains exact-path then unique-basename selection, but
-// rejects ambiguous, unsafe, duplicate and nonregular members. It validates the
-// whole archive, not just the selected member. No member is ever executed.
+// ExtractMemberBounded returns the regular member at exactly the given cleaned
+// slash path, with its executable intent, after validating the whole archive
+// under the same protections as ExtractAllBounded. There is no basename
+// fallback: a pinned member path yields only the bytes at that path (IM-17).
+func ExtractMemberBounded(r io.Reader, format, member string, limits Limits) (Member, error) {
+	members, err := ExtractAllBounded(r, format, limits)
+	if err != nil {
+		return Member{}, err
+	}
+	for _, m := range members {
+		if m.Path == member {
+			return m, nil
+		}
+	}
+	return Member{}, fmt.Errorf("archive: member %q missing (the archive holds %d regular file(s), none at that path)", member, len(members))
+}
+
+// ExtractFileBounded retains exact-path then unique-basename selection for the
+// legacy installer, but rejects ambiguous, unsafe, duplicate and nonregular
+// members. It validates the whole archive, not just the selected member. No
+// member is ever executed. Install-model acquisition uses ExtractMemberBounded.
 func ExtractFileBounded(r io.Reader, format, member string, limits Limits) ([]byte, error) {
 	members, err := ExtractAllBounded(r, format, limits)
 	if err != nil {
@@ -76,23 +119,46 @@ func ExtractFileBounded(r io.Reader, format, member string, limits Limits) ([]by
 
 // ExtractAllBounded decodes every regular member of a tar.gz or zip archive
 // under the same ceilings and protections as ExtractFileBounded (bounded
-// compressed, decoded and expanded bytes, entry count, hidden tar metadata,
-// zip directory bounds, unsafe and duplicate paths, nonregular members) and
-// returns them in archive order with their executable intent. Tree placement
-// (IM-27, IM-29) decodes whole GitHub trees through it.
+// compressed, decoded and expanded bytes, entry count, path bytes and depth,
+// hidden tar metadata, zip directory bounds, unsafe and duplicate paths,
+// nonregular members) and returns them in archive order with their executable
+// intent. Explicit directory entries are validated and dropped; callers that
+// need them use ExtractTreeBounded.
 func ExtractAllBounded(r io.Reader, format string, limits Limits) ([]Member, error) {
+	members, _, err := ExtractTreeBounded(r, format, limits)
+	return members, err
+}
+
+// ExtractTreeBounded is ExtractAllBounded that also returns the archive's
+// explicit directory entries (cleaned slash paths, archive order) so a caller
+// can validate files and directories under one inventory rule. Tree placement
+// (IM-27, IM-29) decodes whole GitHub trees through it.
+func ExtractTreeBounded(r io.Reader, format string, limits Limits) ([]Member, []string, error) {
 	if limits.Entries <= 0 || limits.FileBytes <= 0 || limits.ExpandedBytes <= 0 || limits.DecodedBytes <= 0 {
-		return nil, fmt.Errorf("archive: invalid limits")
+		return nil, nil, fmt.Errorf("archive: invalid limits")
+	}
+	pathBytes, components, err := limits.pathCeilings()
+	if err != nil {
+		return nil, nil, err
 	}
 	compressed, err := ReadBounded(r, limits.CompressedBytes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var members []Member
+	var dirs []string
 	seen := map[string]bool{}
 	var expanded int64
 	add := func(name string, dir bool, size int64, executable bool, r io.Reader) error {
 		name = strings.TrimSuffix(name, "/")
+		// Path ceilings come first: nothing below derives anything from a name
+		// that is longer or deeper than the format allows.
+		if len(name) > pathBytes {
+			return fmt.Errorf("archive: member path exceeds %d bytes", pathBytes)
+		}
+		if strings.Count(name, "/")+1 > components {
+			return fmt.Errorf("archive: member path exceeds %d components", components)
+		}
 		if name == "" || path.IsAbs(name) || path.Clean(name) != name || strings.ContainsAny(name, "\\:\x00") || name == ".." || strings.HasPrefix(name, "../") {
 			return fmt.Errorf("archive: unsafe member %q", name)
 		}
@@ -108,6 +174,7 @@ func ExtractAllBounded(r io.Reader, format string, limits Limits) ([]Member, err
 			if size != 0 {
 				return fmt.Errorf("archive: directory payload")
 			}
+			dirs = append(dirs, name)
 			return nil
 		}
 		data, err := ReadBounded(r, limits.FileBytes)
@@ -125,24 +192,24 @@ func ExtractAllBounded(r io.Reader, format string, limits Limits) ([]Member, err
 		input := bytes.NewReader(compressed)
 		gz, err := gzip.NewReader(input)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		gz.Multistream(false)
 		raw, err := ReadBounded(gz, limits.DecodedBytes)
 		closeErr := gz.Close()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if closeErr != nil {
-			return nil, closeErr
+			return nil, nil, closeErr
 		}
 		if input.Len() != 0 {
-			return nil, fmt.Errorf("archive: trailing compressed data")
+			return nil, nil, fmt.Errorf("archive: trailing compressed data")
 		}
 		// archive/tar hides PAX/GNU metadata from Next. Count and bound those raw
 		// records before passing any bytes to its decoder.
 		if err := boundedTarHeaders(raw, limits); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		tr := tar.NewReader(bytes.NewReader(raw))
 		for {
@@ -151,68 +218,68 @@ func ExtractAllBounded(r io.Reader, format string, limits Limits) ([]Member, err
 				break
 			}
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if h.Typeflag != tar.TypeReg && h.Typeflag != tar.TypeDir {
-				return nil, fmt.Errorf("archive: unsupported member type %d", h.Typeflag)
+				return nil, nil, fmt.Errorf("archive: unsupported member type %d", h.Typeflag)
 			}
 			for key := range h.PAXRecords {
 				if strings.HasPrefix(key, "GNU.sparse") {
-					return nil, fmt.Errorf("archive: sparse member unsupported")
+					return nil, nil, fmt.Errorf("archive: sparse member unsupported")
 				}
 			}
 			if err := add(h.Name, h.Typeflag == tar.TypeDir, h.Size, h.Mode&0o111 != 0, tr); err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 	case FormatZip:
 		// Bound central-directory allocation before archive/zip constructs File rows.
 		end := bytes.LastIndex(compressed, []byte{'P', 'K', 5, 6})
 		if end < 0 || len(compressed)-end < 22 {
-			return nil, fmt.Errorf("archive: missing zip end record")
+			return nil, nil, fmt.Errorf("archive: missing zip end record")
 		}
 		e := compressed[end:]
 		count := int(binary.LittleEndian.Uint16(e[10:12]))
 		if count == 65535 || count > limits.Entries || binary.LittleEndian.Uint16(e[4:6]) != 0 || binary.LittleEndian.Uint16(e[6:8]) != 0 {
-			return nil, fmt.Errorf("archive: zip entry limit, zip64 or multipart unsupported")
+			return nil, nil, fmt.Errorf("archive: zip entry limit, zip64 or multipart unsupported")
 		}
 		if int(binary.LittleEndian.Uint16(e[20:22])) != len(e)-22 {
-			return nil, fmt.Errorf("archive: invalid zip ending")
+			return nil, nil, fmt.Errorf("archive: invalid zip ending")
 		}
 		if err := boundedZipDirectory(compressed, e, count); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		zr, err := zip.NewReader(bytes.NewReader(compressed), int64(len(compressed)))
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if len(zr.File) != count || len(zr.File) > limits.Entries {
-			return nil, fmt.Errorf("archive: zip entry count mismatch")
+			return nil, nil, fmt.Errorf("archive: zip entry count mismatch")
 		}
 		for _, f := range zr.File {
 			if !f.Mode().IsRegular() && !f.FileInfo().IsDir() {
-				return nil, fmt.Errorf("archive: nonregular member %s", f.Name)
+				return nil, nil, fmt.Errorf("archive: nonregular member %s", f.Name)
 			}
 			if f.UncompressedSize64 > uint64(limits.FileBytes) {
-				return nil, fmt.Errorf("archive: member limit exceeded")
+				return nil, nil, fmt.Errorf("archive: member limit exceeded")
 			}
 			rc, err := f.Open()
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			err = add(f.Name, f.FileInfo().IsDir(), int64(f.UncompressedSize64), f.Mode()&0o111 != 0, rc)
 			closeErr := rc.Close()
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			if closeErr != nil {
-				return nil, closeErr
+				return nil, nil, closeErr
 			}
 		}
 	default:
-		return nil, fmt.Errorf("archive: unsupported format %q", format)
+		return nil, nil, fmt.Errorf("archive: unsupported format %q", format)
 	}
-	return members, nil
+	return members, dirs, nil
 }
 
 func boundedTarHeaders(raw []byte, l Limits) error {

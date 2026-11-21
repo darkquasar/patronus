@@ -37,8 +37,37 @@ const (
 // GitHubActionsIssuer is the OIDC issuer of GitHub Actions workflow identities.
 const GitHubActionsIssuer = "https://token.actions.githubusercontent.com"
 
-// trustMaterialSchema is the patronus trust document version.
-const trustMaterialSchema = 1
+// trustMaterialSchema is the patronus trust document version. Version 2 adds
+// the declared evidence policy, the authenticated source and the validity
+// statement.
+const trustMaterialSchema = 2
+
+// EvidencePolicy is the fixed verification evidence a trust document
+// requires. The document declares it; it is never derived from which keys
+// happen to be present, so an incomplete root cannot weaken verification.
+type EvidencePolicy string
+
+const (
+	// PolicyPublicGood is the Sigstore Public Good policy: one verified
+	// transparency log inclusion, one observer timestamp (the log's
+	// integrated time or an RFC 3161 timestamp) and one signed certificate
+	// timestamp from a pinned CT log.
+	PolicyPublicGood EvidencePolicy = "public-good"
+	// PolicyTimestampAuthority is the private-instance policy without a
+	// transparency log: one RFC 3161 signed timestamp from a pinned TSA.
+	PolicyTimestampAuthority EvidencePolicy = "timestamp-authority"
+)
+
+// TrustSource records where the embedded trusted root was taken from so its
+// provenance can be re-checked at release time: the Go module path and
+// version that shipped it, the file inside that module and that file's
+// SHA-256.
+type TrustSource struct {
+	Module  string `json:"module"`
+	Version string `json:"version"`
+	File    string `json:"file"`
+	SHA256  string `json:"sha256"`
+}
 
 //go:embed attestation_trusted_root.json
 var embeddedTrustMaterial []byte
@@ -50,12 +79,16 @@ var embeddedTrustMaterial []byte
 // (I-6): past it, verification refuses with a named diagnostic instead of
 // trusting keys nobody has re-confirmed.
 type TrustMaterial struct {
-	Pinned  time.Time
-	Horizon time.Time
-	Source  string
+	Pinned   time.Time
+	Horizon  time.Time
+	Policy   EvidencePolicy
+	Source   TrustSource
+	Validity string // the document's own statement of its validity policy
 
 	// HasTransparencyLog and HasCertificateTransparency report which evidence
-	// the pinned root can check; the verifier requires every kind it can check.
+	// the pinned root carries; ParseTrustMaterial requires the keys the
+	// declared policy needs, and the policy, not these flags, drives the
+	// verifier.
 	HasTransparencyLog         bool
 	HasCertificateTransparency bool
 	HasTimestampAuthority      bool
@@ -67,7 +100,9 @@ type trustDocument struct {
 	SchemaVersion int             `json:"schemaVersion"`
 	Pinned        string          `json:"pinned"`
 	Horizon       string          `json:"horizon"`
-	Source        string          `json:"source"`
+	Policy        EvidencePolicy  `json:"policy"`
+	Source        TrustSource     `json:"source"`
+	Validity      string          `json:"validity"`
 	TrustedRoot   json.RawMessage `json:"trustedRoot"`
 }
 
@@ -101,13 +136,33 @@ func ParseTrustMaterial(doc []byte) (*TrustMaterial, error) {
 		return nil, &TrustMaterialError{Pinned: pinned, Horizon: horizon, Reason: fmt.Sprintf("trusted root unusable: %v", err)}
 	}
 	m := &TrustMaterial{
-		Pinned: pinned, Horizon: horizon, Source: d.Source, root: tr,
+		Pinned: pinned, Horizon: horizon, Policy: d.Policy, Source: d.Source, Validity: d.Validity, root: tr,
 		HasTransparencyLog:         len(tr.RekorLogs()) > 0,
 		HasCertificateTransparency: len(tr.CTLogs()) > 0,
 		HasTimestampAuthority:      len(tr.TimestampingAuthorities()) > 0,
 	}
-	if !m.HasTransparencyLog && !m.HasTimestampAuthority {
-		return nil, &TrustMaterialError{Pinned: pinned, Horizon: horizon, Reason: "trusted root lists neither a transparency log nor a timestamp authority, so no signature time can be established"}
+	fail := func(reason string) (*TrustMaterial, error) {
+		return nil, &TrustMaterialError{Pinned: pinned, Horizon: horizon, Reason: reason}
+	}
+	if d.Source.Module == "" || d.Source.Version == "" || d.Source.File == "" || !pins.ValidDigest(d.Source.SHA256) {
+		return fail("trust document names no authenticated source (module, version, file and sha256:<64 hex> of the trusted root file)")
+	}
+	switch d.Policy {
+	case PolicyPublicGood:
+		if !m.HasTransparencyLog {
+			return fail("policy public-good requires a transparency log key, but the trusted root pins none")
+		}
+		if !m.HasCertificateTransparency {
+			return fail("policy public-good requires a certificate transparency log key, but the trusted root pins none")
+		}
+	case PolicyTimestampAuthority:
+		if !m.HasTimestampAuthority {
+			return fail("policy timestamp-authority requires a timestamp authority, but the trusted root pins none")
+		}
+	case "":
+		return fail("trust document declares no evidence policy (public-good or timestamp-authority)")
+	default:
+		return fail(fmt.Sprintf("trust document declares unknown evidence policy %q (want public-good or timestamp-authority)", d.Policy))
 	}
 	return m, nil
 }
@@ -127,22 +182,76 @@ func (m *TrustMaterial) Check(now time.Time) error {
 	return nil
 }
 
-// verifierOptions requires every kind of evidence the pinned root can check:
-// transparency-log inclusion and observer timestamps when Rekor logs are
-// pinned, signed certificate timestamps when CT logs are pinned, and RFC 3161
-// signed timestamps when only timestamp authorities are. Signature time
-// always comes from an observer, never WithCurrentTime().
+// verifierOptions encodes the declared policy with fixed thresholds: Public
+// Good requires one transparency log inclusion, one observer timestamp and
+// one signed certificate timestamp; the timestamp-authority policy requires
+// one RFC 3161 signed timestamp. Signature time always comes from an
+// observer, never WithCurrentTime().
 func (m *TrustMaterial) verifierOptions() []verify.VerifierOption {
-	var opts []verify.VerifierOption
-	if m.HasTransparencyLog {
-		opts = append(opts, verify.WithTransparencyLog(1), verify.WithObserverTimestamps(1))
-	} else {
-		opts = append(opts, verify.WithSignedTimestamps(1))
+	switch m.Policy {
+	case PolicyPublicGood:
+		return []verify.VerifierOption{verify.WithTransparencyLog(1), verify.WithObserverTimestamps(1), verify.WithSignedCertificateTimestamps(1)}
+	default:
+		return []verify.VerifierOption{verify.WithSignedTimestamps(1)}
 	}
-	if m.HasCertificateTransparency {
-		opts = append(opts, verify.WithSignedCertificateTimestamps(1))
+}
+
+// keyGap explains a failed verification that is a trust-material problem
+// rather than a bad bundle: the bundle's transparency log entry names a log
+// the pinned root does not carry (an unavailable key), or names a pinned log
+// whose key validity does not cover the entry's integrated time (an expired
+// key), or the signing certificate was issued outside every pinned
+// certificate authority's validity window. It returns nil when the pinned
+// material does cover the bundle's evidence, leaving the failure to the
+// verification stage.
+func (m *TrustMaterial) keyGap(b *bundle.Bundle) error {
+	fail := func(reason string) error {
+		return &TrustMaterialError{Pinned: m.Pinned, Horizon: m.Horizon, Reason: reason}
 	}
-	return opts
+	if m.Policy == PolicyPublicGood {
+		entries, err := b.TlogEntries()
+		if err == nil && len(entries) > 0 {
+			logs := m.root.RekorLogs()
+			covered := false
+			for _, entry := range entries {
+				id := hex.EncodeToString([]byte(entry.LogKeyID()))
+				log, ok := logs[id]
+				if !ok {
+					continue
+				}
+				at := entry.IntegratedTime()
+				if (!log.ValidityPeriodStart.IsZero() && at.Before(log.ValidityPeriodStart)) || (!log.ValidityPeriodEnd.IsZero() && at.After(log.ValidityPeriodEnd)) {
+					return fail(fmt.Sprintf("the pinned transparency log key %s was not valid at the bundle's integrated time %s (pinned validity %s to %s)", id, at.UTC().Format(time.RFC3339), log.ValidityPeriodStart.UTC().Format(time.RFC3339), log.ValidityPeriodEnd.UTC().Format(time.RFC3339)))
+				}
+				covered = true
+			}
+			if !covered {
+				return fail(fmt.Sprintf("the bundle's transparency log %s is not in the pinned trust material (unavailable key)", hex.EncodeToString([]byte(entries[0].LogKeyID()))))
+			}
+		}
+	}
+	content, err := b.VerificationContent()
+	if err != nil {
+		return nil
+	}
+	leaf := content.Certificate()
+	if leaf == nil {
+		return nil
+	}
+	issuedWithin := false
+	for _, authority := range m.root.FulcioCertificateAuthorities() {
+		fca, ok := authority.(*root.FulcioCertificateAuthority)
+		if !ok {
+			return nil
+		}
+		if (fca.ValidityPeriodStart.IsZero() || !leaf.NotBefore.Before(fca.ValidityPeriodStart)) && (fca.ValidityPeriodEnd.IsZero() || !leaf.NotBefore.After(fca.ValidityPeriodEnd)) {
+			issuedWithin = true
+		}
+	}
+	if !issuedWithin {
+		return fail(fmt.Sprintf("no pinned certificate authority was valid when the signing certificate was issued (%s); the trust material predates or postdates this signature", leaf.NotBefore.UTC().Format(time.RFC3339)))
+	}
+	return nil
 }
 
 // TrustMaterialError is the named trust-material diagnostic: the pinned
@@ -200,12 +309,61 @@ var _ AttestationChecker = (*AttestationVerifier)(nil)
 
 var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
+// supportedBundleFormats are the Sigstore bundle media types this verifier
+// reads as attestation carriers. Every one wraps a DSSE envelope with an
+// in-toto statement when used for attestations; the content check below
+// enforces that shape, since the same media types also carry bare message
+// signatures.
+var supportedBundleFormats = map[string]bool{
+	"application/vnd.dev.sigstore.bundle+json;version=0.1": true,
+	"application/vnd.dev.sigstore.bundle+json;version=0.2": true,
+	"application/vnd.dev.sigstore.bundle+json;version=0.3": true,
+	"application/vnd.dev.sigstore.bundle.v0.3+json":        true,
+}
+
+// checkBundleShape requires the bundle to declare a supported format equal to
+// the pinned one and to carry a DSSE envelope (an in-toto statement), never a
+// bare message signature: a valid artifact signature from the right identity is
+// not a publisher attestation (IM-18).
+func checkBundleShape(bundleBytes []byte, locator pins.Attestation) error {
+	var header struct {
+		MediaType string `json:"mediaType"`
+	}
+	if err := json.Unmarshal(bundleBytes, &header); err != nil {
+		return fmt.Errorf("bundle is not JSON: %w", err)
+	}
+	if !supportedBundleFormats[locator.Format] {
+		return fmt.Errorf("pinned bundle format %q is not a supported Sigstore DSSE bundle format", locator.Format)
+	}
+	if header.MediaType != locator.Format {
+		return fmt.Errorf("bundle declares media type %q, pinned format is %q", header.MediaType, locator.Format)
+	}
+	return nil
+}
+
+// statementCoversDigest requires the verified in-toto statement to name the
+// pinned artifact digest among its subjects. The library already binds the
+// digest to the envelope; this keeps the binding explicit at this boundary.
+func statementCoversDigest(res *verify.VerificationResult, digestHex string) error {
+	if res.Statement == nil {
+		return errors.New("bundle verified without an in-toto statement; a signature alone is not an attestation")
+	}
+	for _, subject := range res.Statement.GetSubject() {
+		if strings.EqualFold(subject.GetDigest()["sha256"], digestHex) {
+			return nil
+		}
+	}
+	return fmt.Errorf("verified statement names no subject with sha256 %s", digestHex)
+}
+
 // Verify checks, in order: trust material freshness; that bundleBytes are the
-// pinned bundle (SHA-256); that they decode as a Sigstore bundle; and that the
-// library verifies the signature, observer timestamps, certificate chain and
-// artifact digest, then that the certificate identity is the declared
-// repository's workflow signed through GitHub Actions. Any failure returns a
-// typed error naming the stage; nothing is decoded from the artifact here.
+// pinned bundle (SHA-256); that they declare the pinned, supported DSSE bundle
+// format and decode as a Sigstore bundle carrying a DSSE envelope; and that
+// the library verifies the signature, observer timestamps, certificate chain
+// and artifact digest, that the verified in-toto statement names the pinned
+// digest, and that the certificate identity is the declared repository's
+// workflow signed through GitHub Actions. Any failure returns a typed error
+// naming the stage; nothing is decoded from the artifact here.
 func (v *AttestationVerifier) Verify(bundleBytes []byte, artifactSHA256 string, locator pins.Attestation) (*AttestationResult, error) {
 	if v.Trust == nil {
 		return nil, &TrustMaterialError{Reason: "no trust material configured"}
@@ -232,9 +390,15 @@ func (v *AttestationVerifier) Verify(bundleBytes []byte, artifactSHA256 string, 
 	if err != nil {
 		return nil, &AttestationError{Stage: StageIdentity, Err: err}
 	}
+	if err := checkBundleShape(bundleBytes, locator); err != nil {
+		return nil, &AttestationError{Stage: StageBundleDecode, Err: err}
+	}
 	var b bundle.Bundle
 	if err := b.UnmarshalJSON(bundleBytes); err != nil {
 		return nil, &AttestationError{Stage: StageBundleDecode, Err: err}
+	}
+	if b.Bundle.GetDsseEnvelope() == nil {
+		return nil, &AttestationError{Stage: StageBundleDecode, Err: errors.New("bundle carries a message signature, not a DSSE envelope with an in-toto statement; a signature alone is not an attestation")}
 	}
 	verifier, err := verify.NewVerifier(v.Trust.root, v.Trust.verifierOptions()...)
 	if err != nil {
@@ -247,6 +411,12 @@ func (v *AttestationVerifier) Verify(bundleBytes []byte, artifactSHA256 string, 
 		if errors.As(err, &noIdentity) {
 			return nil, &AttestationError{Stage: StageIdentity, Err: fmt.Errorf("signed by an identity other than %s %s: %w", locator.Repository, locator.Workflow, err)}
 		}
+		if gap := v.Trust.keyGap(&b); gap != nil {
+			return nil, gap
+		}
+		return nil, &AttestationError{Stage: StageVerification, Err: err}
+	}
+	if err := statementCoversDigest(res, digestHex); err != nil {
 		return nil, &AttestationError{Stage: StageVerification, Err: err}
 	}
 	out := &AttestationResult{}

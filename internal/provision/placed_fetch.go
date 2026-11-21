@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/darkquasar/patronus/internal/pins"
@@ -35,10 +36,50 @@ type PlacedFetcher struct {
 
 var _ Fetcher = (*PlacedFetcher)(nil)
 
-// DefaultPlacedFetcher returns the production fetcher: proxy-aware transport,
-// five-minute timeout.
+// Production transport bounds: idle connections are closed after
+// PlacedIdleConnTimeout and capped so repeated acquisitions retain neither
+// connections nor their goroutines.
+const (
+	PlacedIdleConnTimeout     = 90 * time.Second
+	PlacedMaxIdleConns        = 16
+	PlacedMaxIdleConnsPerHost = 4
+)
+
+var (
+	placedTransportOnce sync.Once
+	placedTransport     *http.Transport
+)
+
+// sharedPlacedTransport is the one proxy-aware production transport every
+// default fetcher (and every fetcher without an injected transport) uses.
+func sharedPlacedTransport() *http.Transport {
+	placedTransportOnce.Do(func() {
+		placedTransport = &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			IdleConnTimeout:       PlacedIdleConnTimeout,
+			MaxIdleConns:          PlacedMaxIdleConns,
+			MaxIdleConnsPerHost:   PlacedMaxIdleConnsPerHost,
+			TLSHandshakeTimeout:   30 * time.Second,
+			ExpectContinueTimeout: time.Second,
+			ForceAttemptHTTP2:     true,
+		}
+	})
+	return placedTransport
+}
+
+// DefaultPlacedFetcher returns the production fetcher: the shared bounded
+// proxy-aware transport, five-minute timeout.
 func DefaultPlacedFetcher() *PlacedFetcher {
-	return &PlacedFetcher{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}, Timeout: PlacedFetchTimeout}
+	return &PlacedFetcher{Transport: sharedPlacedTransport(), Timeout: PlacedFetchTimeout}
+}
+
+// transport is the round tripper a fetch uses: the injected one, else the
+// shared production transport.
+func (f *PlacedFetcher) transport() http.RoundTripper {
+	if f.Transport != nil {
+		return f.Transport
+	}
+	return sharedPlacedTransport()
 }
 
 // Fetch GETs location and returns its body, refusing any non-HTTPS location
@@ -57,10 +98,7 @@ func (f *PlacedFetcher) FetchWithHeader(ctx context.Context, location string, he
 	if limit <= 0 {
 		return nil, errors.New("fetch: byte limit must be positive")
 	}
-	transport := f.Transport
-	if transport == nil {
-		transport = &http.Transport{Proxy: http.ProxyFromEnvironment}
-	}
+	transport := f.transport()
 	timeout := f.Timeout
 	if timeout <= 0 {
 		timeout = PlacedFetchTimeout

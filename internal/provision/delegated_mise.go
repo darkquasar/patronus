@@ -32,6 +32,8 @@ func (miseManager) installArgv(ref delegatedRef) []string {
 	return []string{"mise", "install", ref.Token}
 }
 
+func (miseManager) env() []string { return nil }
+
 // miseVersionReport is one installed version of `mise ls --json <tool>` (mise
 // 2025.1): the version, its install path and whether it is installed.
 type miseVersionReport struct {
@@ -103,7 +105,7 @@ func (miseManager) observe(ctx context.Context, b delegatedBoundary, req ObtainR
 		if err != nil {
 			return "", nil, err
 		}
-		cmd, err := delegatedCommandPath(b, manifest.OriginMise, export.Name, rep.InstallPath, path)
+		cmd, err := delegatedCommandPath(b, req.GOOS, manifest.OriginMise, export.Name, rep.InstallPath, rep.InstallPath, path)
 		if err != nil {
 			return "", nil, err
 		}

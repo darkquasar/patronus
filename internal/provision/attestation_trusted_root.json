@@ -1,8 +1,15 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "pinned": "2026-11-21T00:00:00Z",
   "horizon": "2027-11-21T00:00:00Z",
-  "source": "Sigstore Public Good trusted root as shipped in the github.com/sigstore/sigstore-go v1.3.0 module (examples/trusted-root-public-good.json); refreshed only by a Patronus release",
+  "policy": "public-good",
+  "source": {
+    "module": "github.com/sigstore/sigstore-go",
+    "version": "v1.3.0",
+    "file": "examples/trusted-root-public-good.json",
+    "sha256": "sha256:4364d7724c04cc912ce2a6c45ed2610e8d8d1c4dc857fb500292738d4d9c8d2c"
+  },
+  "validity": "Sigstore Public Good trusted root copied verbatim from the pinned verifier module (sha256 above, checked against the module cache at pin time); valid for twelve months from the pin date, after which verification fails closed; refreshed only by a Patronus release that re-pins the module and re-checks the file digest. Never fetched or refreshed at run time.",
   "trustedRoot": {
     "mediaType": "application/vnd.dev.sigstore.trustedroot+json;version=0.1",
     "tlogs": [

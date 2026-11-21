@@ -309,10 +309,15 @@ var RunnerTools = []string{"npx", "pnpx", "bunx", "uvx", "pipx", "uv"}
 var platformOS = map[string]bool{"linux": true, "darwin": true, "windows": true}
 var platformArch = map[string]bool{"amd64": true, "arm64": true}
 
-// SupportedPlatforms is the closed os/arch set Patronus builds and places for
-// (the published GOOS/GOARCH pairs: linux, darwin and windows on amd64 and
-// arm64). An OS-only platform declaration expands over its architectures.
-var SupportedPlatforms = []string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "windows/amd64", "windows/arm64"}
+// supportedPlatforms is the closed os/arch set Patronus builds and places
+// for (the published GOOS/GOARCH pairs: linux, darwin and windows on amd64
+// and arm64). An OS-only platform declaration expands over its
+// architectures. PlatformList hands out copies of this read-only policy.
+var supportedPlatforms = []string{"linux/amd64", "linux/arm64", "darwin/amd64", "darwin/arm64", "windows/amd64", "windows/arm64"}
+
+// PlatformList returns the supported concrete platforms in canonical order
+// (a copy).
+func PlatformList() []string { return append([]string(nil), supportedPlatforms...) }
 
 // ExpandPlatforms expands declared platforms ("os" or "os/arch") into the
 // concrete os/arch set they cover, in declaration order without duplicates.
@@ -323,7 +328,7 @@ func ExpandPlatforms(declared []string) ([]string, error) {
 		if _, _, err := ParsePlatform(d); err != nil {
 			return nil, err
 		}
-		for _, concrete := range SupportedPlatforms {
+		for _, concrete := range supportedPlatforms {
 			if PlatformCovers(d, concrete) && !seen[concrete] {
 				seen[concrete] = true
 				out = append(out, concrete)

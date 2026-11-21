@@ -5,6 +5,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -128,5 +129,75 @@ func TestExtractAllBoundedKeepsProtections(t *testing.T) {
 	}
 	if _, err := ExtractAllBounded(bytes.NewReader(nil), "rar", dp06Limits()); err == nil {
 		t.Fatal("unsupported format accepted")
+	}
+}
+
+// TestExtractAllBoundedEnforcesPathCeilings (F04): every entry's path is held
+// to the directory-package ceilings (512 bytes, 16 components) before any
+// other processing, and a caller may only tighten them. A single deep or long
+// name is refused even when the archive is tiny.
+func TestExtractAllBoundedEnforcesPathCeilings(t *testing.T) {
+	long := strings.Repeat("a", 600)
+	deep := strings.TrimSuffix(strings.Repeat("d/", 17), "/")
+	// Roomy byte limits: a long tar name travels as a PAX record, which the
+	// member bound would otherwise refuse first; this test is about the path.
+	roomy := func(mutate func(*Limits)) Limits {
+		l := dp06Limits()
+		l.FileBytes, l.ExpandedBytes = 4096, 8192
+		mutate(&l)
+		return l
+	}
+	cases := []struct {
+		name   string
+		member string
+		limits Limits
+		want   string
+	}{
+		{"path bytes at the format ceiling", long, roomy(func(*Limits) {}), "path"},
+		{"components at the format ceiling", deep, roomy(func(*Limits) {}), "components"},
+		{"caller-tightened path bytes", "dir/" + strings.Repeat("b", 30), roomy(func(l *Limits) { l.PathBytes = 20 }), "path"},
+		{"caller-tightened components", "a/b/c/d", roomy(func(l *Limits) { l.Components = 3 }), "components"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, format := range []string{FormatTarGz, FormatZip} {
+				data := treeArchive(t, format, []treeMember{{tc.member, 0644, tar.TypeReg, "x"}})
+				_, err := ExtractAllBounded(bytes.NewReader(data), format, tc.limits)
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("%s: err = %v, want mention of %q", format, err, tc.want)
+				}
+			}
+		})
+	}
+	// Limits above the format ceilings are invalid, not a loosening.
+	loose := dp06Limits()
+	loose.PathBytes = 4096
+	if _, err := ExtractAllBounded(bytes.NewReader(treeArchive(t, FormatTarGz, []treeMember{{"a", 0644, tar.TypeReg, "x"}})), FormatTarGz, loose); err == nil {
+		t.Fatal("path ceiling above the format maximum accepted")
+	}
+}
+
+// TestExtractTreeBoundedReturnsExplicitDirectories (F04): tree extraction
+// hands back the archive's explicit directory entries beside its files so the
+// caller validates both under one inventory rule.
+func TestExtractTreeBoundedReturnsExplicitDirectories(t *testing.T) {
+	for _, format := range []string{FormatTarGz, FormatZip} {
+		t.Run(format, func(t *testing.T) {
+			data := treeArchive(t, format, []treeMember{
+				{"fixture-kit/", 0755, tar.TypeDir, ""},
+				{"fixture-kit/bin/", 0755, tar.TypeDir, ""},
+				{"fixture-kit/bin/fixture", 0755, tar.TypeReg, "x"},
+			})
+			files, dirs, err := ExtractTreeBounded(bytes.NewReader(data), format, dp06Limits())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(files) != 1 || files[0].Path != "fixture-kit/bin/fixture" {
+				t.Fatalf("files = %+v", files)
+			}
+			if want := []string{"fixture-kit", "fixture-kit/bin"}; !reflect.DeepEqual(dirs, want) {
+				t.Fatalf("dirs = %v, want %v", dirs, want)
+			}
+		})
 	}
 }

@@ -112,6 +112,10 @@ func TestPlacedTreeRejectsHostileInventoriesBeforeReturningFiles(t *testing.T) {
 		{"backslash", []placedFixtureMember{{"bin/fixture-tree", 0755, 0, "x"}, {"docs\\notes", 0644, 0, "x"}}, "unsafe"},
 		{"missing export", []placedFixtureMember{{"bin/other", 0755, 0, "x"}}, "fixture-tree"},
 		{"entry bound", big, "limit"},
+		{"directory case collision", []placedFixtureMember{{"Bin/", 0755, placedFixtureDir, ""}, {"bin/fixture-tree", 0755, 0, "x"}}, "case"},
+		{"directory reserved spelling", []placedFixtureMember{{"docs./", 0755, placedFixtureDir, ""}, {"bin/fixture-tree", 0755, 0, "x"}}, "Windows"},
+		{"path bytes ceiling", []placedFixtureMember{{"bin/fixture-tree", 0755, 0, "x"}, {"docs/" + strings.Repeat("n", 600), 0644, 0, "x"}}, "path"},
+		{"export without executable intent", []placedFixtureMember{{"bin/fixture-tree", 0644, 0, "x"}}, "executable"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -153,5 +157,40 @@ func TestPlacedFilesDetectReadbackMismatch(t *testing.T) {
 	}
 	if err := acq.Validate(); err == nil {
 		t.Fatal("acquired payload with altered bytes passed the handoff contract")
+	}
+}
+
+// TestPlacedTreeHonoursTighterCallerLimits (F24): both tree decoders apply
+// the caller's tighter ceilings: a small first-party kit that exceeds a
+// caller-specified expansion limit is refused, and an ordinary GitHub tree
+// does not inherit the 32 MiB executable member allowance that binary
+// placement grants.
+func TestPlacedTreeHonoursTighterCallerLimits(t *testing.T) {
+	kit, err := packagebundle.Build(packagebundle.Identity{Name: "fixture-kit", Version: "1.0.0", OS: "darwin", Arch: "arm64"}, pins.Sum([]byte("source")), []packagebundle.File{
+		{Path: "bin/fixture-kit", Mode: 0755, Data: []byte(strings.Repeat("k", 3000))},
+		{Path: "README.md", Mode: 0644, Data: []byte("invented kit\n")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := "https://registry.patronus.quasarops.com/packages/fixture-kit/1.0.0/fixture-kit-1.0.0-darwin-arm64.tar.gz"
+	set := pins.PinSet{Encoding: pins.EncodingVersion, Origin: "patronus", Identity: "fixture-kit", Platforms: []string{"darwin/arm64"},
+		Pins: []pins.Pin{{URL: url, SHA256: pins.Sum(kit), Provenance: pins.Provenance{Method: pins.MethodCatalog, Retrieved: placedFixtureRetrieved}}}}
+	pkg := placedFixturePackage(t, placedFixtureKitYAML, set)
+	tight := PlacedLimits
+	tight.ExpandedBytes = 2048
+	acq, err := (&Placed{Fetch: &placedFixtureFetcher{bodies: map[string][]byte{url: kit}}, Limits: tight}).Obtain(context.Background(), placedFixtureRequest(pkg, "patronus", "darwin", "arm64"))
+	placedFixtureError(t, acq, err, StageDecode, url)
+	if !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("kit over the caller's expansion limit: %v", err)
+	}
+
+	big := placedFixtureTarGz(t, []placedFixtureMember{{"bin/fixture-tree", 0755, 0, "x"}, {"share/blob", 0644, 0, strings.Repeat("\x00", int(packagebundle.DefaultLimits.FileBytes)+1)}})
+	treeSet := placedFixtureTreePins(big)
+	treePkg := placedFixturePackage(t, placedFixtureTreeYAML, treeSet)
+	acq, err = (&Placed{Fetch: &placedFixtureFetcher{bodies: map[string][]byte{treeSet.Pins[0].URL: big}}}).Obtain(context.Background(), placedFixtureRequest(treePkg, "github", "linux", "amd64"))
+	placedFixtureError(t, acq, err, StageDecode, treeSet.Pins[0].URL)
+	if !strings.Contains(err.Error(), "limit") {
+		t.Fatalf("tree member above the 16 MiB kit ceiling accepted under the binary allowance: %v", err)
 	}
 }

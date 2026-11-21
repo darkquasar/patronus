@@ -30,11 +30,25 @@ func (brewManager) reference(pkg manifest.Package) (delegatedRef, error) {
 	return delegatedRef{Name: o.Formula, Token: token}, nil
 }
 
-// installArgv is `brew install <[tap/]formula>`; brew taps on demand, so no
-// separate tap, update or upgrade call is made.
+// installArgv is `brew install --formula <[tap/]formula>`: formula mode so the
+// token is never read as a cask; brew taps on demand, so no separate tap,
+// update or upgrade call is made.
 func (brewManager) installArgv(ref delegatedRef) []string {
-	return []string{"brew", "install", ref.Token}
+	return []string{"brew", "install", "--formula", ref.Token}
 }
+
+// brewEnvironment is the policy every brew invocation carries (I-3): no
+// Homebrew self-update before the command, no upgrade of already installed
+// formulae during install, no installed-dependents check that could rebuild
+// other kegs, and no analytics.
+var brewEnvironment = []string{
+	"HOMEBREW_NO_AUTO_UPDATE=1",
+	"HOMEBREW_NO_INSTALL_UPGRADE=1",
+	"HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1",
+	"HOMEBREW_NO_ANALYTICS=1",
+}
+
+func (brewManager) env() []string { return append([]string(nil), brewEnvironment...) }
 
 // brewFormulaReport is one formula of `brew info --json=v2` (brew 4.4): its
 // full name (tap-qualified when tapped), the installed kegs and the linked one.
@@ -103,7 +117,7 @@ func (brewManager) observe(ctx context.Context, b delegatedBoundary, req ObtainR
 	}
 	commands := make([]Command, 0, len(req.Package.Commands))
 	for _, export := range req.Package.Commands {
-		cmd, err := delegatedCommandPath(b, manifest.OriginBrew, export.Name, prefix, filepath.Join(prefix, "bin", export.Name))
+		cmd, err := delegatedCommandPath(b, req.GOOS, manifest.OriginBrew, export.Name, prefix, prefix, filepath.Join(prefix, "bin", export.Name))
 		if err != nil {
 			return "", nil, err
 		}

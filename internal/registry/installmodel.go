@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -47,6 +48,13 @@ func LoadInstallModel(ctx context.Context, root string) (*InstallModelCatalog, e
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil, fmt.Errorf("registry: %w", err)
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return nil, fmt.Errorf("registry: catalogue root %s: %w", root, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("registry: catalogue root %s is not a directory", root)
 	}
 	l := &installModelLoader{ctx: ctx, root: abs, cat: &InstallModelCatalog{}}
 	for _, step := range []func() error{l.rejectRecipes, l.loadArtifacts, l.loadPackages, l.loadProfiles, l.loadPlugins} {
@@ -103,10 +111,48 @@ func familyOf(data []byte) manifest.Family {
 	return head.Family
 }
 
+// section lists the entries of one catalogue section directory, sorted by
+// name. A missing section is empty; any other discovery failure (an
+// unreadable directory, a broken mount) propagates instead of being read as
+// an empty catalogue.
+func (l *installModelLoader) section(name string) ([]fs.DirEntry, error) {
+	entries, err := os.ReadDir(filepath.Join(l.root, name))
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("registry: %s: %w", name, err)
+	}
+	return entries, nil
+}
+
+// yamlFiles lists the *.yaml and *.yml files directly under a section.
+func (l *installModelLoader) yamlFiles(name string) ([]string, error) {
+	entries, err := l.section(name)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if ext := filepath.Ext(e.Name()); ext == ".yaml" || ext == ".yml" {
+			out = append(out, filepath.Join(l.root, name, e.Name()))
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // rejectRecipes fails on any manifest under recipes/: the directory itself
 // is the retired family's location.
 func (l *installModelLoader) rejectRecipes() error {
-	for _, path := range globYAML(filepath.Join(l.root, "recipes")) {
+	paths, err := l.yamlFiles("recipes")
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
 		if err := l.ctx.Err(); err != nil {
 			return err
 		}
@@ -118,6 +164,9 @@ func (l *installModelLoader) rejectRecipes() error {
 
 func (l *installModelLoader) loadArtifacts() error {
 	dir := filepath.Join(l.root, "artifacts")
+	if _, err := l.section("artifacts"); err != nil {
+		return err
+	}
 	if !isDir(dir) {
 		return nil
 	}
@@ -146,9 +195,21 @@ func (l *installModelLoader) loadArtifacts() error {
 // pins.ValidateIntegrity inside the validator). packages/*/package.yaml is a
 // build descriptor and is never decoded as a manifest.
 func (l *installModelLoader) loadPackages() error {
-	paths, _ := filepath.Glob(filepath.Join(l.root, "packages", "*", "patronus.yaml"))
-	sort.Strings(paths)
-	for _, path := range paths {
+	entries, err := l.section("packages")
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		path := filepath.Join(l.root, "packages", e.Name(), "patronus.yaml")
+		if _, err := os.Stat(path); err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue // a build descriptor alone, or an empty directory
+			}
+			return fmt.Errorf("registry: packages/%s: %w", e.Name(), err)
+		}
 		data, rel, err := l.read(path)
 		if err != nil {
 			return err
@@ -165,8 +226,15 @@ func (l *installModelLoader) loadPackages() error {
 	return nil
 }
 
+// loadProfiles reads profiles/*.yaml; two files declaring one profile name
+// are rejected naming both files.
 func (l *installModelLoader) loadProfiles() error {
-	for _, path := range globYAML(filepath.Join(l.root, "profiles")) {
+	paths, err := l.yamlFiles("profiles")
+	if err != nil {
+		return err
+	}
+	seen := map[string]string{}
+	for _, path := range paths {
 		data, rel, err := l.read(path)
 		if err != nil {
 			return err
@@ -175,14 +243,24 @@ func (l *installModelLoader) loadProfiles() error {
 		if err != nil {
 			return fmt.Errorf("registry: %s: %w", rel, err)
 		}
+		if first, dup := seen[p.Name]; dup {
+			return fmt.Errorf("registry: profile %q is declared twice (%s and %s)", p.Name, first, rel)
+		}
+		seen[p.Name] = rel
 		l.cat.Profiles = append(l.cat.Profiles, InstallModelProfileEntry{Manifest: p, Source: Source{LocalDir: filepath.Dir(path)}})
 	}
 	return nil
 }
 
-// loadPlugins keeps the existing plugin declarations and reader.
+// loadPlugins keeps the existing plugin declarations and reader; two files
+// declaring one plugin name are rejected naming both files.
 func (l *installModelLoader) loadPlugins() error {
-	for _, path := range globYAML(filepath.Join(l.root, "plugins")) {
+	paths, err := l.yamlFiles("plugins")
+	if err != nil {
+		return err
+	}
+	seen := map[string]string{}
+	for _, path := range paths {
 		data, rel, err := l.read(path)
 		if err != nil {
 			return err
@@ -191,6 +269,10 @@ func (l *installModelLoader) loadPlugins() error {
 		if err != nil {
 			return fmt.Errorf("registry: %s: %w", rel, err)
 		}
+		if first, dup := seen[p.Name]; dup {
+			return fmt.Errorf("registry: plugin %q is declared twice (%s and %s)", p.Name, first, rel)
+		}
+		seen[p.Name] = rel
 		l.cat.Plugins = append(l.cat.Plugins, PluginEntry{Manifest: p, Source: Source{LocalDir: filepath.Dir(path)}})
 	}
 	return nil
@@ -216,10 +298,22 @@ func ValidateInstallModelCatalog(cat *InstallModelCatalog) error {
 	if err := manifest.ValidateUniqueNames(artifacts, packages); err != nil {
 		return fmt.Errorf("registry: %w", err)
 	}
+	plugins := map[string]string{}
 	for _, pl := range cat.Plugins {
 		if it, ok := cat.InstallModelItem(pl.Manifest.Name); ok {
 			return fmt.Errorf("registry: name %q used by both %s and plugin", pl.Manifest.Name, it.Family)
 		}
+		if first, dup := plugins[pl.Manifest.Name]; dup {
+			return fmt.Errorf("registry: plugin %q is declared twice (%s and %s)", pl.Manifest.Name, first, pl.Source.Label())
+		}
+		plugins[pl.Manifest.Name] = pl.Source.Label()
+	}
+	profiles := map[string]string{}
+	for _, p := range cat.Profiles {
+		if first, dup := profiles[p.Manifest.Name]; dup {
+			return fmt.Errorf("registry: profile %q is declared twice (%s and %s)", p.Manifest.Name, first, p.Source.Label())
+		}
+		profiles[p.Manifest.Name] = p.Source.Label()
 	}
 	if err := requires.ValidateInstallModel(cat.InstallModelNames(), cat.InstallModelItem); err != nil {
 		return fmt.Errorf("registry: %w", err)
@@ -344,6 +438,15 @@ func (c *InstallModelCatalog) validateProfile(p *manifest.InstallModelProfile) e
 		if c.FindInstallModelArtifact(base) != nil {
 			return fmt.Errorf("selection %q names origin %s, but %q is an artifact; only packages have origins", sel.Name, sel.Origin, base)
 		}
+		// An origin can only belong to a catalogue package: a plugin or an
+		// unknown name carrying one is an authoring fault, never a silent
+		// plan-time skip (plain unresolved names still warn at plan time).
+		for _, pl := range c.Plugins {
+			if pl.Manifest.Name == base {
+				return fmt.Errorf("selection %q names origin %s, but %q is a plugin; only packages have origins", sel.Name, sel.Origin, base)
+			}
+		}
+		return fmt.Errorf("selection %q names origin %s, but %q is not a package in the catalogue", sel.Name, sel.Origin, base)
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,9 +23,10 @@ import (
 // nativepi directly (see the T3 report).
 
 // DelegatedInvocation is one subprocess the obtainer asks the boundary to run:
-// exact argv, never a shell-joined string. Dir and Env are empty for every
-// manager call (inherit the process environment); they exist so a future
-// adapter can scope a call without changing the boundary.
+// exact argv, never a shell-joined string. Dir is empty for every manager
+// call. Env is nil to inherit the process environment unchanged, or the
+// inherited environment plus the manager's invocation policy (brew: no
+// auto-update, no install-time upgrades, no dependents check, no analytics).
 type DelegatedInvocation struct {
 	Argv []string
 	Dir  string
@@ -46,12 +48,29 @@ type DelegatedRunner interface {
 	Run(context.Context, DelegatedInvocation) (DelegatedResult, error)
 }
 
-// DelegatedFS is the injected filesystem boundary for the existence check on
-// manager-reported command paths, so observation tests stay hermetic.
+// DelegatedFS is the injected filesystem boundary for checking manager-reported
+// command paths against the selected installation, so observation tests stay
+// hermetic. Managers link their bin entries, so the boundary resolves symlinks.
 type DelegatedFS interface {
-	// Exists reports whether an absolute path names an existing non-directory
-	// (symlinks are followed: managers link their bin entries).
-	Exists(path string) (bool, error)
+	// Stat follows symlinks and describes what an absolute path finally
+	// names. A missing path is a zero DelegatedFile with Exists false and no
+	// error; any other failure is returned.
+	Stat(path string) (DelegatedFile, error)
+	// ReadFile returns the first limit bytes of a small regular file (the
+	// text of a Windows command shim).
+	ReadFile(path string, limit int64) ([]byte, error)
+}
+
+// DelegatedFile describes a resolved path: whether it exists, the absolute
+// path it resolves to after following symlinks, and whether that target is a
+// directory, a regular file, and executable (any execute bit; always false on
+// Windows, where the bit carries no meaning).
+type DelegatedFile struct {
+	Exists     bool
+	Target     string
+	Dir        bool
+	Regular    bool
+	Executable bool
 }
 
 // OSDelegatedRunner runs argv through os/exec with no shell.
@@ -83,16 +102,40 @@ func (OSDelegatedRunner) Run(ctx context.Context, in DelegatedInvocation) (Deleg
 // OSDelegatedFS is the production filesystem boundary.
 type OSDelegatedFS struct{}
 
-// Exists follows symlinks and reports an existing non-directory.
-func (OSDelegatedFS) Exists(path string) (bool, error) {
-	info, err := os.Stat(path)
+var _ DelegatedFS = OSDelegatedFS{}
+
+// Stat resolves symlinks with filepath.EvalSymlinks and describes the target.
+func (OSDelegatedFS) Stat(path string) (DelegatedFile, error) {
+	target, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return false, nil
+		if errors.Is(err, os.ErrNotExist) {
+			return DelegatedFile{}, nil
 		}
-		return false, err
+		return DelegatedFile{}, err
 	}
-	return !info.IsDir(), nil
+	info, err := os.Stat(target)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return DelegatedFile{}, nil
+		}
+		return DelegatedFile{}, err
+	}
+	if !filepath.IsAbs(target) {
+		if target, err = filepath.Abs(target); err != nil {
+			return DelegatedFile{}, err
+		}
+	}
+	return DelegatedFile{Exists: true, Target: target, Dir: info.IsDir(), Regular: info.Mode().IsRegular(), Executable: info.Mode()&0o111 != 0}, nil
+}
+
+// ReadFile reads at most limit bytes of path.
+func (OSDelegatedFS) ReadFile(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, limit))
 }
 
 // Delegated failure reasons.
@@ -147,6 +190,11 @@ type delegatedManager interface {
 	reference(pkg manifest.Package) (delegatedRef, error)
 	// installArgv is the consented install command: argv[0] is the manager.
 	installArgv(ref delegatedRef) []string
+	// env lists the environment entries every invocation of this manager
+	// carries on top of the inherited process environment, or nil when the
+	// manager needs no policy through the environment (I-3: no implicit
+	// update, upgrade or download of host tooling).
+	env() []string
 	// observe queries the manager after a successful install and returns the
 	// observed version and the absolute command paths for the declared exports.
 	observe(ctx context.Context, b delegatedBoundary, req ObtainRequest, ref delegatedRef) (string, []Command, error)
@@ -157,12 +205,13 @@ type delegatedManager interface {
 type delegatedBoundary struct {
 	runner DelegatedRunner
 	fs     DelegatedFS
+	env    []string // nil: inherit; otherwise the inherited environment plus the manager policy
 }
 
 // run executes one observation command and returns its stdout; a non-zero exit
 // or a start failure is an observation error carrying the argv.
 func (b delegatedBoundary) run(ctx context.Context, argv []string) (string, error) {
-	res, err := b.runner.Run(ctx, DelegatedInvocation{Argv: argv})
+	res, err := b.runner.Run(ctx, DelegatedInvocation{Argv: argv, Env: b.env})
 	if err != nil {
 		return "", fmt.Errorf("%s: %w", strings.Join(argv, " "), err)
 	}
@@ -221,7 +270,10 @@ func (o *DelegatedObtainer) Obtain(ctx context.Context, req ObtainRequest) (Acqu
 	}
 	argv := m.installArgv(ref)
 	b := o.boundary()
-	res, err := b.runner.Run(ctx, DelegatedInvocation{Argv: argv})
+	if policy := m.env(); len(policy) > 0 {
+		b.env = append(os.Environ(), policy...)
+	}
+	res, err := b.runner.Run(ctx, DelegatedInvocation{Argv: argv, Env: b.env})
 	if err != nil {
 		return fail(DelegatedReasonUnavailable, argv, err)
 	}
@@ -317,23 +369,54 @@ func delegatedWithin(root, path string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// delegatedCommandPath checks one manager-reported command location: absolute,
-// inside the manager's reported installation root and present on disk.
-func delegatedCommandPath(b delegatedBoundary, origin, name, root, path string) (Command, error) {
+// delegatedCommandPath checks one manager-reported command location against
+// the selected installation: the path is absolute and lies lexically inside
+// listedRoot (where the manager says it exposes commands); once symlinks are
+// resolved it is a regular executable file (on Windows a regular file) whose
+// resolved location lies inside the resolved root (the installation it must
+// belong to). A link into another package, a directory, a plain data file or
+// an absent target is an observation failure, never a recorded command.
+func delegatedCommandPath(b delegatedBoundary, goos, origin, name, listedRoot, root, path string) (Command, error) {
 	if !filepath.IsAbs(path) {
 		return Command{}, fmt.Errorf("%s reported a non-absolute path %q for command %s", origin, path, name)
 	}
-	if !delegatedWithin(root, path) {
-		return Command{}, fmt.Errorf("%s reported command %s at %s, outside its installation %s", origin, name, path, root)
+	if !delegatedWithin(listedRoot, path) {
+		return Command{}, fmt.Errorf("%s reported command %s at %s, outside its installation %s", origin, name, path, listedRoot)
 	}
-	ok, err := b.fs.Exists(path)
+	rootInfo, err := b.fs.Stat(root)
 	if err != nil {
-		return Command{}, fmt.Errorf("command %s at %s: %w", name, path, err)
+		return Command{}, fmt.Errorf("installation %s: %w", root, err)
 	}
-	if !ok {
-		return Command{}, fmt.Errorf("%s reported command %s at %s, which does not exist", origin, name, path)
+	if !rootInfo.Exists || !rootInfo.Dir {
+		return Command{}, fmt.Errorf("%s installation %s does not exist as a directory", origin, root)
+	}
+	info, err := delegatedExecutable(b, goos, origin, name, path)
+	if err != nil {
+		return Command{}, err
+	}
+	if !delegatedWithin(rootInfo.Target, info.Target) {
+		return Command{}, fmt.Errorf("%s reported command %s at %s, which resolves to %s, outside its installation %s", origin, name, path, info.Target, rootInfo.Target)
 	}
 	return Command{Name: name, Path: path}, nil
+}
+
+// delegatedExecutable resolves path and requires an existing regular file that
+// is executable (any execute bit) on POSIX hosts.
+func delegatedExecutable(b delegatedBoundary, goos, origin, name, path string) (DelegatedFile, error) {
+	info, err := b.fs.Stat(path)
+	if err != nil {
+		return DelegatedFile{}, fmt.Errorf("command %s at %s: %w", name, path, err)
+	}
+	if !info.Exists || info.Dir {
+		return DelegatedFile{}, fmt.Errorf("%s reported command %s at %s, which does not exist", origin, name, path)
+	}
+	if !info.Regular {
+		return DelegatedFile{}, fmt.Errorf("%s reported command %s at %s, which resolves to %s, not a regular file", origin, name, path, info.Target)
+	}
+	if goos != "windows" && !info.Executable {
+		return DelegatedFile{}, fmt.Errorf("%s reported command %s at %s, which resolves to %s, a file that is not executable", origin, name, path, info.Target)
+	}
+	return info, nil
 }
 
 // delegatedLine returns the single trimmed line of a manager's output, or an

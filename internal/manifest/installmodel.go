@@ -44,9 +44,13 @@ const (
 	OriginPi       = "pi"
 )
 
-// OriginNames lists the closed origin set in canonical order: placed origins
-// first, then delegated managers.
-var OriginNames = []string{OriginPatronus, OriginGithub, OriginNpm, OriginUv, OriginBrew, OriginMise, OriginPi}
+// originNames is the closed origin set in canonical order: placed origins
+// first, then delegated managers. It is read-only policy; OriginList hands
+// out copies so no caller can change the enumeration process-wide.
+var originNames = []string{OriginPatronus, OriginGithub, OriginNpm, OriginUv, OriginBrew, OriginMise, OriginPi}
+
+// OriginList returns the closed origin set in canonical order (a copy).
+func OriginList() []string { return append([]string(nil), originNames...) }
 
 var knownOrigins = map[string]bool{
 	OriginPatronus: true, OriginGithub: true, OriginNpm: true, OriginUv: true,
@@ -373,7 +377,7 @@ func (p *Package) UnmarshalJSON(data []byte) error {
 // Declared returns the declared origin names in canonical order.
 func (f From) Declared() []string {
 	var out []string
-	for _, name := range OriginNames {
+	for _, name := range originNames {
 		if f.Has(name) {
 			out = append(out, name)
 		}
@@ -466,7 +470,7 @@ type UnknownOriginError struct {
 }
 
 func (e *UnknownOriginError) Error() string {
-	return fmt.Sprintf("%s: unknown origin %q (known: %s)", e.Where, e.Origin, strings.Join(OriginNames, ", "))
+	return fmt.Sprintf("%s: unknown origin %q (known: %s)", e.Where, e.Origin, strings.Join(originNames, ", "))
 }
 
 // Requirement is a parsed family-qualified requires reference (IM-20). Origin
@@ -520,7 +524,7 @@ func ParseRequirement(text string) (Requirement, error) {
 			return Requirement{}, &InvalidRequirementError{Text: text, Reason: "only a package reference may name an installer"}
 		}
 		if parts[2] == "" || !KnownOrigin(parts[2]) {
-			return Requirement{}, &InvalidRequirementError{Text: text, Reason: fmt.Sprintf("unknown origin %q (known: %s)", parts[2], strings.Join(OriginNames, ", "))}
+			return Requirement{}, &InvalidRequirementError{Text: text, Reason: fmt.Sprintf("unknown origin %q (known: %s)", parts[2], strings.Join(originNames, ", "))}
 		}
 		r.Origin = parts[2]
 	}

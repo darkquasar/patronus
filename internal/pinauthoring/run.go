@@ -6,7 +6,11 @@
 package pinauthoring
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"gopkg.in/yaml.v3"
 	"znkr.io/diff/textdiff"
 
 	"github.com/darkquasar/patronus/internal/manifest"
@@ -104,19 +109,36 @@ func Run(ctx context.Context, opts Options, w io.Writer) error {
 	if _, err := os.Stat(opts.CatalogRoot); err != nil {
 		return fmt.Errorf("catalogue root %s: %w", opts.CatalogRoot, err)
 	}
+	// Every read and write goes through a handle rooted at the catalogue: a
+	// symlinked ancestor cannot redirect the manifest read or the later
+	// replacement outside the tree the operator named.
+	catalog, err := os.OpenRoot(opts.CatalogRoot)
+	if err != nil {
+		return fmt.Errorf("catalogue root %s: %w", opts.CatalogRoot, err)
+	}
+	defer catalog.Close()
 	relPath := filepath.ToSlash(filepath.Join(packagesDir, opts.Package, manifestFile))
-	path := filepath.Join(opts.CatalogRoot, packagesDir, opts.Package, manifestFile)
-	original, err := os.ReadFile(path)
+	path := filepath.Join(packagesDir, opts.Package, manifestFile)
+	original, err := catalog.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("package %s: manifest %s: %w", opts.Package, relPath, err)
 	}
-	pkg, err := manifest.DecodePackage(original)
+	// The author declaration is validated with its generated pins stripped
+	// (manifest.Package.Validate through DecodePackage): stale pins from an
+	// earlier release are regenerated, never a reason to refuse. The proposed
+	// output is held to ValidatePublished below.
+	declaration, err := stripPins(original)
+	if err != nil {
+		return fmt.Errorf("package %s: %s: %w", opts.Package, relPath, err)
+	}
+	pkg, err := manifest.DecodePackage(declaration)
 	if err != nil {
 		return fmt.Errorf("package %s: %s: %w", opts.Package, relPath, err)
 	}
 	if pkg.Name != opts.Package {
 		return fmt.Errorf("package %s: %s declares name %q", opts.Package, relPath, pkg.Name)
 	}
+	recorded := recordedPins(original)
 	r, err := newResolver(opts, w)
 	if err != nil {
 		return err
@@ -127,11 +149,11 @@ func Run(ctx context.Context, opts Options, w io.Writer) error {
 		if !manifest.PlacedOrigin(origin) {
 			continue
 		}
-		resolved, err := r.resolve(ctx, pkg, origin)
+		existing := recorded[origin]
+		resolved, err := r.resolve(ctx, pkg, origin, existing)
 		if err != nil {
 			return err
 		}
-		existing := existingPins(pkg, origin)
 		if sameResolution(existing, resolved) {
 			fmt.Fprintf(w, "pins unchanged for %s (%s): resolved identical digests; nothing to write\n", pkg.Name, origin)
 			continue
@@ -162,7 +184,7 @@ func Run(ctx context.Context, opts Options, w io.Writer) error {
 		fmt.Fprintf(w, "preview: no changes written; run with --deploy to write %s\n", relPath)
 		return nil
 	}
-	if err := writeFileAtomic(path, current); err != nil {
+	if err := replaceSnapshot(catalog, path, original, current); err != nil {
 		return fmt.Errorf("package %s: write %s: %w", pkg.Name, relPath, err)
 	}
 	fmt.Fprintf(w, "wrote %s\n", relPath)
@@ -222,24 +244,36 @@ func (r *resolver) warnf(format string, args ...any) {
 
 func (r *resolver) retrieved() string { return r.now.UTC().Format(retrievedLayout) }
 
-func (r *resolver) resolve(ctx context.Context, pkg *manifest.Package, origin string) (pins.PinSet, error) {
+// resolve produces the origin's pin set; existing is the set the manifest
+// currently carries (nil when none), consulted only to keep a previously
+// recorded attestation discovery when the lookup is indeterminate.
+func (r *resolver) resolve(ctx context.Context, pkg *manifest.Package, origin string, existing *pins.PinSet) (pins.PinSet, error) {
 	switch origin {
 	case manifest.OriginGithub:
-		return r.resolveGithub(ctx, pkg)
+		return r.resolveGithub(ctx, pkg, existing)
 	case manifest.OriginPatronus:
 		return r.resolvePatronus(pkg)
 	}
 	return pins.PinSet{}, &ResolutionError{Package: pkg.Name, Origin: origin, Reason: "origin has no pins"}
 }
 
-func existingPins(pkg *manifest.Package, origin string) *pins.PinSet {
-	switch origin {
-	case manifest.OriginGithub:
-		return pkg.From.Github.Pins
-	case manifest.OriginPatronus:
-		return pkg.From.Patronus.Pins
+// recordedPins reads the pin sets the manifest currently carries without
+// validating them against the declaration (they may be stale); only the
+// unchanged-resolution comparison consults them. An undecodable document
+// yields no recorded pins.
+func recordedPins(doc []byte) map[string]*pins.PinSet {
+	var raw manifest.Package
+	if err := yaml.Unmarshal(doc, &raw); err != nil {
+		return nil
 	}
-	return nil
+	out := map[string]*pins.PinSet{}
+	if raw.From.Github != nil {
+		out[manifest.OriginGithub] = raw.From.Github.Pins
+	}
+	if raw.From.Patronus != nil {
+		out[manifest.OriginPatronus] = raw.From.Patronus.Pins
+	}
+	return out
 }
 
 // sameResolution reports whether a freshly resolved set carries the same
@@ -270,27 +304,39 @@ func sameResolution(existing *pins.PinSet, resolved pins.PinSet) bool {
 	return string(a) == string(b)
 }
 
-// writeFileAtomic writes data beside path and renames it into place; the
-// temporary file is removed on any failure.
-func writeFileAtomic(path string, data []byte) (err error) {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*")
+// replaceSnapshot writes data beside path inside the catalogue root and
+// renames it into place, but only while the manifest on disk still equals the
+// snapshot that was resolved: an author edit made during resolution is kept
+// and reported instead of being overwritten. The temporary file is removed on
+// any failure.
+func replaceSnapshot(catalog *os.Root, path string, snapshot, data []byte) (err error) {
+	current, err := catalog.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, snapshot) {
+		return errors.New("the manifest changed while the pins were being resolved; review the edit and run again")
+	}
+	var suffix [6]byte
+	if _, err := rand.Read(suffix[:]); err != nil {
+		return err
+	}
+	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+"."+hex.EncodeToString(suffix[:])+".tmp")
+	f, err := catalog.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if err != nil {
-			os.Remove(tmp.Name())
+			catalog.Remove(tmp)
 		}
 	}()
-	if _, err = tmp.Write(data); err != nil {
-		tmp.Close()
+	if _, err = f.Write(data); err != nil {
+		f.Close()
 		return err
 	}
-	if err = tmp.Close(); err != nil {
+	if err = f.Close(); err != nil {
 		return err
 	}
-	if err = os.Chmod(tmp.Name(), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp.Name(), path)
+	return catalog.Rename(tmp, path)
 }

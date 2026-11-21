@@ -26,10 +26,13 @@ func (uvManager) reference(pkg manifest.Package) (delegatedRef, error) {
 	return delegatedRef{Name: o.Reference, Version: o.Version, Token: o.Reference + "==" + o.Version}, nil
 }
 
-// installArgv is `uv tool install <name==version>`.
+// installArgv is `uv tool install --no-python-downloads <name==version>`: uv
+// may use an interpreter already on the host but never fetches one (I-3).
 func (uvManager) installArgv(ref delegatedRef) []string {
-	return []string{"uv", "tool", "install", ref.Token}
+	return []string{"uv", "tool", "install", "--no-python-downloads", ref.Token}
 }
+
+func (uvManager) env() []string { return nil }
 
 // uvToolReport is one tool of `uv tool list --show-paths` (uv 0.5): the tool
 // line `<name> v<version> (<environment dir>)` followed by one `- <command>
@@ -104,8 +107,9 @@ func parseUvToolList(out, name string) (uvToolReport, error) {
 
 // observe reads uv's tool directory and bin directory, lists tools with their
 // paths, and records the listed path of every declared export after checking
-// the tool environment lies under the tool directory and each executable under
-// the bin directory.
+// the tool environment lies under the tool directory, each listed executable
+// under the bin directory, and each executable resolves into the tool's own
+// environment.
 func (uvManager) observe(ctx context.Context, b delegatedBoundary, req ObtainRequest, ref delegatedRef) (string, []Command, error) {
 	dirArgv := []string{"uv", "tool", "dir"}
 	out, err := b.run(ctx, dirArgv)
@@ -145,7 +149,7 @@ func (uvManager) observe(ctx context.Context, b delegatedBoundary, req ObtainReq
 		if !ok {
 			return "", nil, fmt.Errorf("uv tool %s installs no executable %q (listed: %s)", ref.Name, export.Name, strings.Join(sortedKeys(rep.Executables), ", "))
 		}
-		cmd, err := delegatedCommandPath(b, manifest.OriginUv, export.Name, binDir, path)
+		cmd, err := delegatedCommandPath(b, req.GOOS, manifest.OriginUv, export.Name, binDir, rep.Environment, path)
 		if err != nil {
 			return "", nil, err
 		}

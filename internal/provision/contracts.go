@@ -45,6 +45,7 @@ type Choice struct {
 type Selection struct {
 	Origin     string
 	Switch     bool
+	Recorded   string // the installed origin before this selection ("" for a fresh install); the one a switch removes
 	Overridden []Choice
 	Blocked    []string
 }
@@ -200,6 +201,7 @@ const (
 	ReasonConflict   = "conflict"   // two explicit choices at one level disagree
 	ReasonUndeclared = "undeclared" // an explicit origin the package does not declare
 	ReasonBlocked    = "blocked"    // no usable origin: every candidate's need is absent
+	ReasonUnmatched  = "unmatched"  // an explicit choice names a package the plan does not contain
 )
 
 // SelectionError is a typed origin-selection failure. Choices carry the
@@ -231,6 +233,12 @@ func (e *SelectionError) Error() string {
 		return fmt.Sprintf("package %s: %s selects origin %s, which the package does not declare (declared: %s)", e.Package, owner, origin, strings.Join(e.Declared, ", "))
 	case ReasonBlocked:
 		return fmt.Sprintf("package %s: no usable origin; tried %s (host tool absent)", e.Package, strings.Join(e.Tried, ", "))
+	case ReasonUnmatched:
+		owner, origin := "", ""
+		if len(e.Choices) > 0 {
+			owner, origin = e.Choices[0].Owner, e.Choices[0].Origin
+		}
+		return fmt.Sprintf("package %s: %s selects origin %s, but %s is not a package in this plan", e.Package, owner, origin, e.Package)
 	default:
 		return fmt.Sprintf("package %s: origin selection failed (%s)", e.Package, e.Reason)
 	}

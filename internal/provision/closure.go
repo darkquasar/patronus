@@ -46,7 +46,14 @@ func itemLabel(family manifest.Family, name, source string) string {
 // undeclared installer segment, cycle) is a RequirementError labelled with the
 // declaring item and wrapping the requires fault.
 func Close(seeds []string, items requires.InstallModelLookup) ([]Member, error) {
-	order, err := requires.ExpandInstallModel(seeds, items)
+	return CloseExcluding(seeds, nil, items)
+}
+
+// CloseExcluding is Close with profile exclusions (`without`): excluded names
+// are dropped from the seeds and never pulled back through an edge, and a
+// retained item that requires an excluded one is a RequirementError.
+func CloseExcluding(seeds, excluded []string, items requires.InstallModelLookup) ([]Member, error) {
+	order, err := requires.ExpandInstallModelExcluding(seeds, excluded, items)
 	if err != nil {
 		var ge *requires.InstallModelError
 		if errors.As(err, &ge) {

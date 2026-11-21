@@ -47,11 +47,107 @@ func (r *delegatedRecorder) Run(_ context.Context, in DelegatedInvocation) (Dele
 	return DelegatedResult{}, errors.New("unscripted manager invocation: " + strings.Join(in.Argv, " "))
 }
 
-// delegatedFakeFS is the injected filesystem boundary: only the listed
-// absolute paths exist.
-type delegatedFakeFS map[string]bool
+// delegatedFakeEntry is one node of the fake filesystem: a directory, a
+// symlink to another node, or a regular file with its executable bit and
+// (for Windows shims) its text.
+type delegatedFakeEntry struct {
+	dir  bool
+	link string
+	exec bool
+	text string
+}
 
-func (f delegatedFakeFS) Exists(path string) (bool, error) { return f[path], nil }
+// delegatedFakeFS is the injected filesystem boundary: only the listed
+// absolute paths exist, symlinks resolve through the map.
+type delegatedFakeFS map[string]delegatedFakeEntry
+
+// resolve follows symlinks in the path itself and in any ancestor, as
+// filepath.EvalSymlinks does; "" means the path names nothing.
+func (f delegatedFakeFS) resolve(path string) (string, delegatedFakeEntry, error) {
+	for hops := 0; hops < 16; hops++ {
+		e, ok := f[path]
+		if ok && e.link == "" {
+			return path, e, nil
+		}
+		if ok {
+			path = e.link
+			continue
+		}
+		// An ancestor may be a link: rewrite the prefix and retry.
+		rewritten := false
+		for dir := filepath.Dir(path); dir != "/" && dir != "."; dir = filepath.Dir(dir) {
+			if a, ok := f[dir]; ok && a.link != "" {
+				path = a.link + strings.TrimPrefix(path, dir)
+				rewritten = true
+				break
+			}
+		}
+		if !rewritten {
+			return "", delegatedFakeEntry{}, nil
+		}
+	}
+	return "", delegatedFakeEntry{}, errors.New("fake fs: symlink loop at " + path)
+}
+
+func (f delegatedFakeFS) Stat(path string) (DelegatedFile, error) {
+	target, e, err := f.resolve(path)
+	if err != nil || target == "" {
+		return DelegatedFile{}, err
+	}
+	return DelegatedFile{Exists: true, Target: target, Dir: e.dir, Regular: !e.dir, Executable: e.exec}, nil
+}
+
+func (f delegatedFakeFS) ReadFile(path string, limit int64) ([]byte, error) {
+	target, e, err := f.resolve(path)
+	if err != nil {
+		return nil, err
+	}
+	if target == "" || e.dir {
+		return nil, os.ErrNotExist
+	}
+	text := e.text
+	if int64(len(text)) > limit {
+		text = text[:limit]
+	}
+	return []byte(text), nil
+}
+
+// delegatedFS merges fake filesystem fragments; later fragments win.
+func delegatedFS(parts ...delegatedFakeFS) delegatedFakeFS {
+	out := delegatedFakeFS{}
+	for _, p := range parts {
+		for k, v := range p {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func fakeDirs(paths ...string) delegatedFakeFS {
+	out := delegatedFakeFS{}
+	for _, p := range paths {
+		out[p] = delegatedFakeEntry{dir: true}
+	}
+	return out
+}
+
+func fakeExec(paths ...string) delegatedFakeFS {
+	out := delegatedFakeFS{}
+	for _, p := range paths {
+		out[p] = delegatedFakeEntry{exec: true}
+	}
+	return out
+}
+
+func fakePlain(path string) delegatedFakeFS { return delegatedFakeFS{path: delegatedFakeEntry{}} }
+
+func fakeLink(path, target string) delegatedFakeFS {
+	return delegatedFakeFS{path: delegatedFakeEntry{link: target}}
+}
+
+func fakeShim(path, text string) delegatedFakeFS {
+	return delegatedFakeFS{path: delegatedFakeEntry{text: text}}
+}
 
 // delegatedPackage builds an invented package declaring every delegated
 // origin, with two command exports to mirror the two-executable case.
@@ -130,22 +226,62 @@ const npmPrefix = "/home/fixture/.local/share/npm-global"
 // for the fixture reference.
 func delegatedNpmScript(t *testing.T, rec *delegatedRecorder) {
 	t.Helper()
-	rec.script([]string{"npm", "install", "-g", "@fixture/graph@2.3.4"}, "added 1 package in 2s\n")
+	rec.script([]string{"npm", "install", "-g", "--no-fund", "--no-audit", "--no-update-notifier", "@fixture/graph@2.3.4"}, "added 1 package in 2s\n")
 	rec.script([]string{"npm", "prefix", "-g"}, delegatedSample(t, "npm-10.9.2-prefix-g.txt"))
 	rec.script([]string{"npm", "ls", "-g", "--json", "--long", "--depth=0", "@fixture/graph"}, delegatedSample(t, "npm-10.9.2-ls-g-long.json"))
 }
 
 const (
+	npmPackage = npmPrefix + "/lib/node_modules/@fixture/graph"
 	uvToolDir  = "/home/fixture/.local/share/uv/tools"
+	uvEnv      = uvToolDir + "/fixture-graph"
 	uvBinDir   = "/home/fixture/.local/bin"
 	brewOpt    = "/home/linuxbrew/.linuxbrew/opt/fixture-graph"
+	brewCellar = "/home/linuxbrew/.linuxbrew/Cellar/fixture-graph/2.3.4"
 	miseInstal = "/home/fixture/.local/share/mise/installs/fixture-graph/2.3.4"
 )
+
+// delegatedNpmFS mirrors an npm global prefix: the package under
+// lib/node_modules with its executable bin targets, and bin/ shims linking to
+// them.
+func delegatedNpmFS() delegatedFakeFS {
+	return delegatedFS(
+		fakeDirs(npmPrefix, npmPrefix+"/bin", npmPackage),
+		fakeExec(npmPackage+"/bin/cli.js", npmPackage+"/bin/mcp.js"),
+		fakeLink(npmPrefix+"/bin/fixture-graph", npmPackage+"/bin/cli.js"),
+		fakeLink(npmPrefix+"/bin/fixture-graph-mcp", npmPackage+"/bin/mcp.js"),
+	)
+}
+
+// delegatedUvFS mirrors uv's layout: the tool environment under the tool
+// directory and bin/ links into it.
+func delegatedUvFS() delegatedFakeFS {
+	return delegatedFS(
+		fakeDirs(uvToolDir, uvEnv, uvBinDir),
+		fakeExec(uvEnv+"/bin/fixture-graph", uvEnv+"/bin/fixture-graph-mcp"),
+		fakeLink(uvBinDir+"/fixture-graph", uvEnv+"/bin/fixture-graph"),
+		fakeLink(uvBinDir+"/fixture-graph-mcp", uvEnv+"/bin/fixture-graph-mcp"),
+	)
+}
+
+// delegatedBrewFS mirrors Homebrew: the opt prefix is a symlink to the keg.
+func delegatedBrewFS() delegatedFakeFS {
+	return delegatedFS(
+		fakeDirs(brewCellar),
+		fakeLink(brewOpt, brewCellar),
+		fakeExec(brewCellar+"/bin/fixture-graph", brewCellar+"/bin/fixture-graph-mcp"),
+	)
+}
+
+// delegatedMiseFS mirrors a mise install directory.
+func delegatedMiseFS() delegatedFakeFS {
+	return delegatedFS(fakeDirs(miseInstal), fakeExec(miseInstal+"/bin/fixture-graph", miseInstal+"/bin/fixture-graph-mcp"))
+}
 
 // delegatedUvScript scripts the uv 0.5.11 install and observation commands.
 func delegatedUvScript(t *testing.T, rec *delegatedRecorder) {
 	t.Helper()
-	rec.script([]string{"uv", "tool", "install", "fixture-graph==2.3.4"}, "Installed 2 executables: fixture-graph, fixture-graph-mcp\n")
+	rec.script([]string{"uv", "tool", "install", "--no-python-downloads", "fixture-graph==2.3.4"}, "Installed 2 executables: fixture-graph, fixture-graph-mcp\n")
 	rec.script([]string{"uv", "tool", "dir"}, delegatedSample(t, "uv-0.5.11-tool-dir.txt"))
 	rec.script([]string{"uv", "tool", "dir", "--bin"}, delegatedSample(t, "uv-0.5.11-tool-dir-bin.txt"))
 	rec.script([]string{"uv", "tool", "list", "--show-paths"}, delegatedSample(t, "uv-0.5.11-tool-list-show-paths.txt"))
@@ -154,7 +290,7 @@ func delegatedUvScript(t *testing.T, rec *delegatedRecorder) {
 // delegatedBrewScript scripts the brew 4.4.15 install and observation commands.
 func delegatedBrewScript(t *testing.T, rec *delegatedRecorder) {
 	t.Helper()
-	rec.script([]string{"brew", "install", "fixture-org/tools/fixture-graph"}, "==> Pouring fixture-graph--2.3.4.bottle.tar.gz\n")
+	rec.script([]string{"brew", "install", "--formula", "fixture-org/tools/fixture-graph"}, "==> Pouring fixture-graph--2.3.4.bottle.tar.gz\n")
 	rec.script([]string{"brew", "--prefix", "fixture-org/tools/fixture-graph"}, delegatedSample(t, "brew-4.4.15-prefix-formula.txt"))
 	rec.script([]string{"brew", "info", "--json=v2", "fixture-org/tools/fixture-graph"}, delegatedSample(t, "brew-4.4.15-info-json-v2.json"))
 }
@@ -181,13 +317,13 @@ type delegatedFixtureCase struct {
 
 func delegatedCases() []delegatedFixtureCase {
 	return []delegatedFixtureCase{
-		{manifest.OriginNpm, delegatedNpmScript, delegatedFakeFS{npmPrefix + "/bin/fixture-graph": true, npmPrefix + "/bin/fixture-graph-mcp": true},
-			"npm install -g @fixture/graph@2.3.4", "@fixture/graph@2.3.4", "2.3.4", [2]string{npmPrefix + "/bin/fixture-graph", npmPrefix + "/bin/fixture-graph-mcp"}},
-		{manifest.OriginUv, delegatedUvScript, delegatedFakeFS{uvBinDir + "/fixture-graph": true, uvBinDir + "/fixture-graph-mcp": true},
-			"uv tool install fixture-graph==2.3.4", "fixture-graph==2.3.4", "2.3.4", [2]string{uvBinDir + "/fixture-graph", uvBinDir + "/fixture-graph-mcp"}},
-		{manifest.OriginBrew, delegatedBrewScript, delegatedFakeFS{brewOpt + "/bin/fixture-graph": true, brewOpt + "/bin/fixture-graph-mcp": true},
-			"brew install fixture-org/tools/fixture-graph", "fixture-org/tools/fixture-graph", "2.3.4", [2]string{brewOpt + "/bin/fixture-graph", brewOpt + "/bin/fixture-graph-mcp"}},
-		{manifest.OriginMise, delegatedMiseScript, delegatedFakeFS{miseInstal + "/bin/fixture-graph": true, miseInstal + "/bin/fixture-graph-mcp": true},
+		{manifest.OriginNpm, delegatedNpmScript, delegatedNpmFS(),
+			"npm install -g --no-fund --no-audit --no-update-notifier @fixture/graph@2.3.4", "@fixture/graph@2.3.4", "2.3.4", [2]string{npmPrefix + "/bin/fixture-graph", npmPrefix + "/bin/fixture-graph-mcp"}},
+		{manifest.OriginUv, delegatedUvScript, delegatedUvFS(),
+			"uv tool install --no-python-downloads fixture-graph==2.3.4", "fixture-graph==2.3.4", "2.3.4", [2]string{uvBinDir + "/fixture-graph", uvBinDir + "/fixture-graph-mcp"}},
+		{manifest.OriginBrew, delegatedBrewScript, delegatedBrewFS(),
+			"brew install --formula fixture-org/tools/fixture-graph", "fixture-org/tools/fixture-graph", "2.3.4", [2]string{brewOpt + "/bin/fixture-graph", brewOpt + "/bin/fixture-graph-mcp"}},
+		{manifest.OriginMise, delegatedMiseScript, delegatedMiseFS(),
 			"mise install fixture-graph@2.3.4", "fixture-graph@2.3.4", "2.3.4", [2]string{miseInstal + "/bin/fixture-graph", miseInstal + "/bin/fixture-graph-mcp"}},
 	}
 }
@@ -262,7 +398,7 @@ func TestDelegatedInstallFailureProducesNoObservation(t *testing.T) {
 		})
 	}
 	rec := newDelegatedRecorder()
-	rec.errors[delegatedKey([]string{"brew", "install", "fixture-org/tools/fixture-graph"})] = errors.New("exec: brew: not found")
+	rec.errors[delegatedKey([]string{"brew", "install", "--formula", "fixture-org/tools/fixture-graph"})] = errors.New("exec: brew: not found")
 	got, err := (&DelegatedObtainer{Runner: rec, FS: delegatedFakeFS{}}).Obtain(context.Background(), delegatedRequest(manifest.OriginBrew, true))
 	delegatedFailure(t, got, err, DelegatedReasonUnavailable)
 }
@@ -279,7 +415,7 @@ func TestDelegatedMalformedObservationNeverSucceeds(t *testing.T) {
 		fs    delegatedFakeFS
 		match string
 	}
-	outside := delegatedFakeFS{"/elsewhere/fixture-graph": true, "/elsewhere/fixture-graph-mcp": true}
+	outside := fakeExec("/elsewhere/fixture-graph", "/elsewhere/fixture-graph-mcp")
 	cases := map[string][]tamper{
 		manifest.OriginNpm: {
 			{name: "malformed json", argv: []string{"npm", "ls", "-g", "--json", "--long", "--depth=0", "@fixture/graph"}, out: `{"dependencies": {`, match: "malformed"},
@@ -287,7 +423,7 @@ func TestDelegatedMalformedObservationNeverSucceeds(t *testing.T) {
 			{name: "missing bin", argv: []string{"npm", "ls", "-g", "--json", "--long", "--depth=0", "@fixture/graph"}, out: strings.Replace(delegatedSample(t, "npm-10.9.2-ls-g-long.json"), `"fixture-graph-mcp": "bin/mcp.js"`, `"other": "bin/o.js"`, 1), match: "fixture-graph-mcp"},
 			{name: "package outside prefix", argv: []string{"npm", "prefix", "-g"}, out: "/elsewhere\n", match: "outside"},
 			{name: "relative prefix", argv: []string{"npm", "prefix", "-g"}, out: "relative/prefix\n", match: "absolute"},
-			{name: "bin missing on disk", fs: delegatedFakeFS{npmPrefix + "/bin/fixture-graph": true}, match: "does not exist"},
+			{name: "bin missing on disk", fs: delegatedFS(delegatedNpmFS(), delegatedFakeFS{npmPrefix + "/bin/fixture-graph-mcp": {link: npmPackage + "/bin/gone.js"}}), match: "does not exist"},
 		},
 		manifest.OriginUv: {
 			{name: "unrecognised line", argv: []string{"uv", "tool", "list", "--show-paths"}, out: "fixture-graph v2.3.4\n", match: "unrecognised"},
@@ -296,7 +432,7 @@ func TestDelegatedMalformedObservationNeverSucceeds(t *testing.T) {
 			{name: "missing executable", argv: []string{"uv", "tool", "list", "--show-paths"}, out: "fixture-graph v2.3.4 (/home/fixture/.local/share/uv/tools/fixture-graph)\n- fixture-graph (/home/fixture/.local/bin/fixture-graph)\n", match: "fixture-graph-mcp"},
 			{name: "executable outside bin dir", argv: []string{"uv", "tool", "dir", "--bin"}, out: "/elsewhere/bin\n", match: "outside"},
 			{name: "environment outside tool dir", argv: []string{"uv", "tool", "dir"}, out: "/elsewhere/tools\n", match: "outside"},
-			{name: "bin missing on disk", fs: delegatedFakeFS{uvBinDir + "/fixture-graph": true}, match: "does not exist"},
+			{name: "bin missing on disk", fs: delegatedFS(delegatedUvFS(), delegatedFakeFS{uvBinDir + "/fixture-graph-mcp": {link: uvEnv + "/bin/gone"}}), match: "does not exist"},
 		},
 		manifest.OriginBrew: {
 			{name: "malformed json", argv: []string{"brew", "info", "--json=v2", "fixture-org/tools/fixture-graph"}, out: `{"formulae": [`, match: "malformed"},
@@ -313,7 +449,7 @@ func TestDelegatedMalformedObservationNeverSucceeds(t *testing.T) {
     },`, 1), match: "not installed"},
 			{name: "which outside install path", argv: []string{"mise", "which", "--tool", "fixture-graph@2.3.4", "fixture-graph-mcp"}, out: "/usr/bin/fixture-graph-mcp\n", match: "outside"},
 			{name: "which multi-line", argv: []string{"mise", "which", "--tool", "fixture-graph@2.3.4", "fixture-graph"}, out: "warning: something\n/home/fixture/.local/share/mise/installs/fixture-graph/2.3.4/bin/fixture-graph\n", match: "one line"},
-			{name: "bin missing on disk", fs: delegatedFakeFS{miseInstal + "/bin/fixture-graph": true}, match: "does not exist"},
+			{name: "bin missing on disk", fs: delegatedFS(fakeDirs(miseInstal), fakeExec(miseInstal+"/bin/fixture-graph")), match: "does not exist"},
 		},
 	}
 	for _, tc := range delegatedCases() {
@@ -342,7 +478,7 @@ func TestDelegatedMalformedObservationNeverSucceeds(t *testing.T) {
 	rec := newDelegatedRecorder()
 	delegatedBrewScript(t, rec)
 	rec.script([]string{"brew", "info", "--json=v2", "fixture-org/tools/fixture-graph"}, strings.Replace(delegatedSample(t, "brew-4.4.15-info-json-v2.json"), `"linked_keg": "2.3.4"`, `"linked_keg": null`, 1))
-	got, err := (&DelegatedObtainer{Runner: rec, FS: delegatedFakeFS{brewOpt + "/bin/fixture-graph": true, brewOpt + "/bin/fixture-graph-mcp": true}}).Obtain(context.Background(), delegatedRequest(manifest.OriginBrew, true))
+	got, err := (&DelegatedObtainer{Runner: rec, FS: delegatedBrewFS()}).Obtain(context.Background(), delegatedRequest(manifest.OriginBrew, true))
 	if err != nil || got.Observation.Version != "2.3.4" {
 		t.Fatalf("unlinked single keg: %+v %v", got.Observation, err)
 	}
@@ -411,47 +547,56 @@ func TestDelegatedReinstallDecision(t *testing.T) {
 	pkg := delegatedPackage()
 	recorded := Observation{Origin: manifest.OriginBrew, Reference: "fixture-org/tools/fixture-graph", Version: "2.3.4",
 		Commands: []Command{{Name: "fixture-graph", Path: brewOpt + "/bin/fixture-graph"}, {Name: "fixture-graph-mcp", Path: brewOpt + "/bin/fixture-graph-mcp"}}}
-	present := delegatedFakeFS{brewOpt + "/bin/fixture-graph": true, brewOpt + "/bin/fixture-graph-mcp": true}
+	brewProbe := func(fs delegatedFakeFS) DelegatedProbe {
+		rec := newDelegatedRecorder()
+		delegatedBrewScript(t, rec)
+		return DelegatedProbe{Runner: rec, FS: fs, GOOS: "linux"}
+	}
+	present := delegatedBrewFS()
 
-	d, err := DelegatedReinstall(recorded, pkg, manifest.OriginBrew, present)
+	d, err := DelegatedReinstall(context.Background(), recorded, pkg, manifest.OriginBrew, brewProbe(present))
 	if err != nil || d.Reinstall {
 		t.Fatalf("unchanged installation: %+v %v", d, err)
 	}
 	drifted := recorded
 	drifted.Version = "2.9.0"
-	if d, err := DelegatedReinstall(drifted, pkg, manifest.OriginBrew, present); err != nil || d.Reinstall {
+	if d, err := DelegatedReinstall(context.Background(), drifted, pkg, manifest.OriginBrew, brewProbe(present)); err != nil || d.Reinstall {
 		t.Fatalf("brew observed-version change alone forced reinstall: %+v %v", d, err)
 	}
-	missing := delegatedFakeFS{brewOpt + "/bin/fixture-graph": true}
-	if d, err := DelegatedReinstall(recorded, pkg, manifest.OriginBrew, missing); err != nil || !d.Reinstall || !strings.Contains(d.Reason, "fixture-graph-mcp") {
+	missing := delegatedFS(fakeDirs(brewCellar), fakeLink(brewOpt, brewCellar), fakeExec(brewCellar+"/bin/fixture-graph"))
+	if d, err := DelegatedReinstall(context.Background(), recorded, pkg, manifest.OriginBrew, brewProbe(missing)); err != nil || !d.Reinstall || !strings.Contains(d.Reason, "fixture-graph-mcp") {
 		t.Fatalf("missing command did not force reinstall: %+v %v", d, err)
 	}
 	unrecorded := recorded
 	unrecorded.Commands = recorded.Commands[:1]
-	if d, err := DelegatedReinstall(unrecorded, pkg, manifest.OriginBrew, present); err != nil || !d.Reinstall || !strings.Contains(d.Reason, "fixture-graph-mcp") {
+	if d, err := DelegatedReinstall(context.Background(), unrecorded, pkg, manifest.OriginBrew, brewProbe(present)); err != nil || !d.Reinstall || !strings.Contains(d.Reason, "fixture-graph-mcp") {
 		t.Fatalf("unrecorded export did not force reinstall: %+v %v", d, err)
 	}
+	// A changed reference or origin needs no query at all: the probe's runner
+	// is an unscripted recorder that would fail any invocation.
+	silent := DelegatedProbe{Runner: newDelegatedRecorder(), FS: present, GOOS: "linux"}
 	retapped := pkg
 	retapped.From.Brew = &manifest.BrewOrigin{Formula: "fixture-graph", Tap: "other-org/tools"}
-	if d, err := DelegatedReinstall(recorded, retapped, manifest.OriginBrew, present); err != nil || !d.Reinstall || !strings.Contains(d.Reason, "other-org/tools/fixture-graph") {
+	if d, err := DelegatedReinstall(context.Background(), recorded, retapped, manifest.OriginBrew, silent); err != nil || !d.Reinstall || !strings.Contains(d.Reason, "other-org/tools/fixture-graph") {
 		t.Fatalf("changed brew reference did not force reinstall: %+v %v", d, err)
 	}
-	if d, err := DelegatedReinstall(recorded, pkg, manifest.OriginMise, present); err != nil || !d.Reinstall {
+	if d, err := DelegatedReinstall(context.Background(), recorded, pkg, manifest.OriginMise, silent); err != nil || !d.Reinstall {
 		t.Fatalf("origin switch did not force reinstall: %+v %v", d, err)
 	}
 
 	npmRecorded := Observation{Origin: manifest.OriginNpm, Reference: "@fixture/graph@2.3.4", Version: "2.3.4",
 		Commands: []Command{{Name: "fixture-graph", Path: npmPrefix + "/bin/fixture-graph"}, {Name: "fixture-graph-mcp", Path: npmPrefix + "/bin/fixture-graph-mcp"}}}
-	npmPresent := delegatedFakeFS{npmPrefix + "/bin/fixture-graph": true, npmPrefix + "/bin/fixture-graph-mcp": true}
-	if d, err := DelegatedReinstall(npmRecorded, pkg, manifest.OriginNpm, npmPresent); err != nil || d.Reinstall {
+	npmRec := newDelegatedRecorder()
+	delegatedNpmScript(t, npmRec)
+	if d, err := DelegatedReinstall(context.Background(), npmRecorded, pkg, manifest.OriginNpm, DelegatedProbe{Runner: npmRec, FS: delegatedNpmFS(), GOOS: "linux"}); err != nil || d.Reinstall {
 		t.Fatalf("unchanged npm installation: %+v %v", d, err)
 	}
 	bumped := pkg
 	bumped.From.Npm = &manifest.ManagerOrigin{Reference: "@fixture/graph", Version: "2.3.5"}
-	if d, err := DelegatedReinstall(npmRecorded, bumped, manifest.OriginNpm, npmPresent); err != nil || !d.Reinstall || !strings.Contains(d.Reason, "2.3.5") {
+	if d, err := DelegatedReinstall(context.Background(), npmRecorded, bumped, manifest.OriginNpm, silent); err != nil || !d.Reinstall || !strings.Contains(d.Reason, "2.3.5") {
 		t.Fatalf("pinned npm version bump did not force reinstall: %+v %v", d, err)
 	}
-	if _, err := DelegatedReinstall(npmRecorded, pkg, manifest.OriginGithub, npmPresent); err == nil {
+	if _, err := DelegatedReinstall(context.Background(), npmRecorded, pkg, manifest.OriginGithub, silent); err == nil {
 		t.Fatal("placed origin accepted by the delegated reinstall helper")
 	}
 	if ref, err := DelegatedReference(pkg, manifest.OriginMise); err != nil || ref != "fixture-graph@2.3.4" {
@@ -625,4 +770,197 @@ func TestDelegatedParsesVersionedSamples(t *testing.T) {
 			t.Fatal("missing tool accepted")
 		}
 	})
+}
+
+// wantBrewEnv is the Homebrew environment every brew invocation carries so
+// a consented install never updates Homebrew itself, upgrades other formulae,
+// re-checks installed dependents or reports analytics (I-3: Patronus never
+// changes host tooling beyond the selected package).
+var wantBrewEnv = []string{"HOMEBREW_NO_AUTO_UPDATE=1", "HOMEBREW_NO_INSTALL_UPGRADE=1", "HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1", "HOMEBREW_NO_ANALYTICS=1"}
+
+// TestDelegatedInvocationPolicyDisablesImplicitHostToolEffects (F02, I-3): the
+// effective invocation policy is asserted per manager, not just the words of
+// argv: brew runs in formula mode with the auto-update, install-upgrade,
+// dependents-check and analytics switches set in an environment that inherits
+// the process environment; uv never downloads a Python; npm runs without fund,
+// audit or update-notifier side effects. npm, uv and mise inherit the
+// environment unchanged (nil Env).
+func TestDelegatedInvocationPolicyDisablesImplicitHostToolEffects(t *testing.T) {
+	inherited := os.Environ()
+	for _, tc := range delegatedCases() {
+		t.Run(tc.origin, func(t *testing.T) {
+			rec := newDelegatedRecorder()
+			tc.script(t, rec)
+			if _, err := (&DelegatedObtainer{Runner: rec, FS: tc.fs}).Obtain(context.Background(), delegatedRequest(tc.origin, true)); err != nil {
+				t.Fatal(err)
+			}
+			install := rec.calls[0].Argv
+			switch tc.origin {
+			case manifest.OriginBrew:
+				if !reflect.DeepEqual(install[:3], []string{"brew", "install", "--formula"}) {
+					t.Fatalf("brew install is not in formula mode: %v", install)
+				}
+			case manifest.OriginUv:
+				if !reflect.DeepEqual(install[:4], []string{"uv", "tool", "install", "--no-python-downloads"}) {
+					t.Fatalf("uv install may download a Python: %v", install)
+				}
+			case manifest.OriginNpm:
+				if !reflect.DeepEqual(install[:6], []string{"npm", "install", "-g", "--no-fund", "--no-audit", "--no-update-notifier"}) {
+					t.Fatalf("npm install keeps fund/audit/notifier side effects: %v", install)
+				}
+			}
+			for _, call := range rec.calls {
+				if tc.origin != manifest.OriginBrew {
+					if call.Env != nil {
+						t.Fatalf("%s invocation %v sets an environment: %v", tc.origin, call.Argv, call.Env)
+					}
+					continue
+				}
+				if len(call.Env) < len(inherited)+len(wantBrewEnv) || !reflect.DeepEqual(call.Env[:len(inherited)], inherited) {
+					t.Fatalf("brew invocation %v does not inherit the process environment: %d entries", call.Argv, len(call.Env))
+				}
+				for _, want := range wantBrewEnv {
+					found := false
+					for _, have := range call.Env[len(inherited):] {
+						if have == want {
+							found = true
+						}
+					}
+					if !found {
+						t.Fatalf("brew invocation %v lacks %s: %v", call.Argv, want, call.Env[len(inherited):])
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestDelegatedCommandMustBelongToSelectedInstallation (F03, IM-13): a
+// manager-reported command is recorded only when, after resolving symlinks,
+// it is a regular executable that belongs to the selected installation: for
+// npm the shim must resolve to the package's own reported bin target, and for
+// uv, brew and mise the resolved path must lie inside the selected tool
+// environment, keg or install directory. A same-named shim pointing into
+// another package, a plain file in the bin directory, or a non-executable
+// target is an observation failure, never a recorded command.
+func TestDelegatedCommandMustBelongToSelectedInstallation(t *testing.T) {
+	other := npmPrefix + "/lib/node_modules/other/bin/mcp.js"
+	cases := []struct {
+		name   string
+		origin string
+		fs     delegatedFakeFS
+		match  string
+	}{
+		{"npm shim links into another package", manifest.OriginNpm, delegatedFS(delegatedNpmFS(), fakeExec(other), fakeLink(npmPrefix+"/bin/fixture-graph-mcp", other)), other},
+		{"npm shim is a plain file, not the package target", manifest.OriginNpm, delegatedFS(delegatedNpmFS(), fakeExec(npmPrefix+"/bin/fixture-graph-mcp")), "bin/mcp.js"},
+		{"npm bin target is not executable", manifest.OriginNpm, delegatedFS(delegatedNpmFS(), fakePlain(npmPackage+"/bin/mcp.js")), "executable"},
+		{"uv link leaves the tool environment", manifest.OriginUv, delegatedFS(delegatedUvFS(), fakeExec(uvToolDir+"/other-fixture/bin/fixture-graph-mcp"), fakeLink(uvBinDir+"/fixture-graph-mcp", uvToolDir+"/other-fixture/bin/fixture-graph-mcp")), "outside"},
+		{"uv target is not executable", manifest.OriginUv, delegatedFS(delegatedUvFS(), fakePlain(uvEnv+"/bin/fixture-graph-mcp")), "executable"},
+		{"brew keg entry links outside the keg", manifest.OriginBrew, delegatedFS(delegatedBrewFS(), fakeExec("/usr/bin/fixture-graph-mcp"), fakeLink(brewCellar+"/bin/fixture-graph-mcp", "/usr/bin/fixture-graph-mcp")), "outside"},
+		{"mise which resolves outside the install", manifest.OriginMise, delegatedFS(delegatedMiseFS(), fakeExec("/usr/bin/fixture-graph-mcp"), fakeLink(miseInstal+"/bin/fixture-graph-mcp", "/usr/bin/fixture-graph-mcp")), "outside"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := newDelegatedRecorder()
+			for _, c := range delegatedCases() {
+				if c.origin == tc.origin {
+					c.script(t, rec)
+				}
+			}
+			got, err := (&DelegatedObtainer{Runner: rec, FS: tc.fs}).Obtain(context.Background(), delegatedRequest(tc.origin, true))
+			delegatedFailure(t, got, err, DelegatedReasonObservation)
+			if !strings.Contains(err.Error(), tc.match) {
+				t.Fatalf("error %q does not mention %q", err, tc.match)
+			}
+		})
+	}
+
+	// Windows: npm shims are .cmd files beside the prefix whose text names the
+	// package target; a shim naming another package is rejected.
+	winFS := func(mcpText string) delegatedFakeFS {
+		return delegatedFS(
+			fakeDirs(npmPrefix, npmPackage),
+			fakePlain(npmPackage+"/bin/cli.js"), fakePlain(npmPackage+"/bin/mcp.js"),
+			fakeShim(npmPrefix+"/fixture-graph.cmd", "@ECHO off\r\nnode \"%~dp0\\node_modules\\@fixture\\graph\\bin\\cli.js\" %*\r\n"),
+			fakeShim(npmPrefix+"/fixture-graph-mcp.cmd", mcpText),
+		)
+	}
+	rec := newDelegatedRecorder()
+	delegatedNpmScript(t, rec)
+	req := delegatedRequest(manifest.OriginNpm, true)
+	req.GOOS = "windows"
+	got, err := (&DelegatedObtainer{Runner: rec, FS: winFS("@ECHO off\r\nnode \"%~dp0\\node_modules\\@fixture\\graph\\bin\\mcp.js\" %*\r\n")}).Obtain(context.Background(), req)
+	if err != nil || len(got.Observation.Commands) != 2 || got.Observation.Commands[1].Path != npmPrefix+"/fixture-graph-mcp.cmd" {
+		t.Fatalf("windows shims naming the package target: %+v %v", got.Observation.Commands, err)
+	}
+	rec = newDelegatedRecorder()
+	delegatedNpmScript(t, rec)
+	got, err = (&DelegatedObtainer{Runner: rec, FS: winFS("@ECHO off\r\nnode \"%~dp0\\node_modules\\other\\bin\\mcp.js\" %*\r\n")}).Obtain(context.Background(), req)
+	delegatedFailure(t, got, err, DelegatedReasonObservation)
+	if !strings.Contains(err.Error(), "mcp.js") {
+		t.Fatalf("windows shim into another package accepted or misreported: %v", err)
+	}
+}
+
+// TestDelegatedReinstallComparesCurrentManagerState (F17, IM-26): the
+// reinstall decision is taken against what the manager reports now, through
+// its read-only queries, not against the record alone. A record whose old
+// shim still exists but whose package npm now installs elsewhere is stale; a
+// package with no declared commands is still checked for presence; an
+// installation that matches the record is up to date and only read-only
+// queries ran; brew's observed-version drift alone still forces nothing.
+func TestDelegatedReinstallComparesCurrentManagerState(t *testing.T) {
+	pkg := delegatedPackage()
+	npmRecorded := Observation{Origin: manifest.OriginNpm, Reference: "@fixture/graph@2.3.4", Version: "2.3.4",
+		Commands: []Command{{Name: "fixture-graph", Path: npmPrefix + "/bin/fixture-graph"}, {Name: "fixture-graph-mcp", Path: npmPrefix + "/bin/fixture-graph-mcp"}}}
+
+	// npm now reports another global prefix; the old shims survive on disk.
+	const moved = "/home/fixture/.local/share/npm-moved"
+	movedPkg := moved + "/lib/node_modules/@fixture/graph"
+	rec := newDelegatedRecorder()
+	delegatedNpmScript(t, rec)
+	rec.script([]string{"npm", "prefix", "-g"}, moved+"\n")
+	rec.script([]string{"npm", "ls", "-g", "--json", "--long", "--depth=0", "@fixture/graph"}, strings.ReplaceAll(delegatedSample(t, "npm-10.9.2-ls-g-long.json"), npmPrefix, moved))
+	fs := delegatedFS(delegatedNpmFS(),
+		fakeDirs(moved, moved+"/bin", movedPkg), fakeExec(movedPkg+"/bin/cli.js", movedPkg+"/bin/mcp.js"),
+		fakeLink(moved+"/bin/fixture-graph", movedPkg+"/bin/cli.js"), fakeLink(moved+"/bin/fixture-graph-mcp", movedPkg+"/bin/mcp.js"))
+	d, err := DelegatedReinstall(context.Background(), npmRecorded, pkg, manifest.OriginNpm, DelegatedProbe{Runner: rec, FS: fs, GOOS: "linux"})
+	if err != nil || !d.Reinstall || !strings.Contains(d.Reason, moved) {
+		t.Fatalf("moved installation reported up to date: %+v %v", d, err)
+	}
+	delegatedAssertNoForbiddenCall(t, rec.calls)
+	for _, c := range rec.calls {
+		if len(c.Argv) > 1 && c.Argv[1] == "install" {
+			t.Fatalf("reinstall decision ran an install: %v", c.Argv)
+		}
+	}
+
+	// No declared commands: presence is still established through the listing.
+	bare := pkg
+	bare.Commands = nil
+	bareRecorded := Observation{Origin: manifest.OriginNpm, Reference: "@fixture/graph@2.3.4", Version: "2.3.4"}
+	rec = newDelegatedRecorder()
+	delegatedNpmScript(t, rec)
+	rec.script([]string{"npm", "ls", "-g", "--json", "--long", "--depth=0", "@fixture/graph"}, `{"dependencies": {}}`)
+	d, err = DelegatedReinstall(context.Background(), bareRecorded, bare, manifest.OriginNpm, DelegatedProbe{Runner: rec, FS: delegatedNpmFS(), GOOS: "linux"})
+	if err != nil || !d.Reinstall || !strings.Contains(d.Reason, "@fixture/graph") {
+		t.Fatalf("absent commandless package reported up to date: %+v %v", d, err)
+	}
+
+	// Current state matches the record: up to date.
+	rec = newDelegatedRecorder()
+	delegatedNpmScript(t, rec)
+	if d, err := DelegatedReinstall(context.Background(), npmRecorded, pkg, manifest.OriginNpm, DelegatedProbe{Runner: rec, FS: delegatedNpmFS(), GOOS: "linux"}); err != nil || d.Reinstall {
+		t.Fatalf("matching installation: %+v %v", d, err)
+	}
+
+	// brew: the observed version drifted, every path is unchanged: no reinstall.
+	brewRecorded := Observation{Origin: manifest.OriginBrew, Reference: "fixture-org/tools/fixture-graph", Version: "2.3.4",
+		Commands: []Command{{Name: "fixture-graph", Path: brewOpt + "/bin/fixture-graph"}, {Name: "fixture-graph-mcp", Path: brewOpt + "/bin/fixture-graph-mcp"}}}
+	rec = newDelegatedRecorder()
+	delegatedBrewScript(t, rec)
+	rec.script([]string{"brew", "info", "--json=v2", "fixture-org/tools/fixture-graph"}, strings.ReplaceAll(delegatedSample(t, "brew-4.4.15-info-json-v2.json"), "2.3.4", "2.9.0"))
+	if d, err := DelegatedReinstall(context.Background(), brewRecorded, pkg, manifest.OriginBrew, DelegatedProbe{Runner: rec, FS: delegatedBrewFS(), GOOS: "linux"}); err != nil || d.Reinstall {
+		t.Fatalf("brew version drift forced reinstall: %+v %v", d, err)
+	}
 }

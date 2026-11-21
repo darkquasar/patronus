@@ -3,9 +3,11 @@ package pinauthoring
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -296,5 +298,310 @@ func TestRunRejectsUnsafeCatalogInputs(t *testing.T) {
 	}
 	if err := Run(context.Background(), fixtureOptions(g, filepath.Join(root, "missing"), "fixture-cli", false), &bytes.Buffer{}); err == nil || !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("missing catalogue root: %v", err)
+	}
+}
+
+// TestRunRegeneratesPinsAfterDeclarationChange (F06, IM-16): an author who
+// changes the release of an already pinned manifest runs the resolver again;
+// the stale pins are regenerated for the new release instead of being rejected
+// as a declaration mismatch, and the written manifest is publishable.
+func TestRunRegeneratesPinsAfterDeclarationChange(t *testing.T) {
+	g := fixture.New(t)
+	fixture.Standard(t, g)
+	root := fixture.CatalogCopy(t)
+	if err := Run(context.Background(), fixtureOptions(g, root, "fixture-cli", true), &bytes.Buffer{}); err != nil {
+		t.Fatalf("first deploy: %v", err)
+	}
+	// The author bumps the release; the fixture publishes the new release with
+	// different bytes.
+	const repo, newTag = "fixture-org/fixture-cli", "v1.1.0"
+	linux := fixture.TarGz(t, "fixture-cli", []byte("#!/bin/sh\necho fixture-cli linux 1.1\n"))
+	darwin := fixture.TarGz(t, "fixture-cli", []byte("#!/bin/sh\necho fixture-cli darwin 1.1\n"))
+	windows := fixture.Zip(t, "fixture-cli.exe", []byte("MZ invented windows 1.1"))
+	g.Asset(repo, newTag, "fixture-cli-linux-amd64.tar.gz", linux, true)
+	g.Asset(repo, newTag, "fixture-cli-darwin-arm64.tar.gz", darwin, true)
+	g.Asset(repo, newTag, "fixture-cli-windows-amd64.zip", windows, true)
+	path := filepath.Join(root, "packages", "fixture-cli", "patronus.yaml")
+	edited := strings.Replace(string(fixture.Manifest(t, root, "fixture-cli")), "release: v1.0.0", "release: "+newTag, 1)
+	if err := os.WriteFile(path, []byte(edited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := Run(context.Background(), fixtureOptions(g, root, "fixture-cli", true), &out); err != nil {
+		t.Fatalf("regeneration after a release change: %v\n%s", err, out.String())
+	}
+	pkg := fixtureDecode(t, root, "fixture-cli")
+	if err := pkg.ValidatePublished(); err != nil {
+		t.Fatal(err)
+	}
+	set := pkg.From.Github.Pins
+	if set == nil || len(set.Pins) != 3 {
+		t.Fatalf("pins = %+v", set)
+	}
+	for _, p := range set.Pins {
+		if p.Provenance.Ref != newTag || !strings.Contains(p.URL, "/releases/download/"+newTag+"/") {
+			t.Fatalf("pin %s still carries the old release: %+v", p.Platform, p)
+		}
+		if p.Platform == "linux/amd64" && p.SHA256 != fixture.Digest(linux) {
+			t.Fatalf("linux pin digest %s is not the new release's %s", p.SHA256, fixture.Digest(linux))
+		}
+	}
+}
+
+// TestRunConfinesReadsAndWritesToTheCatalogueRoot (F09): the manifest is read
+// and replaced through a handle rooted at the catalogue: a `packages`
+// directory that is a symlink to a tree outside the root is refused, so an
+// authoring run can never read or replace a manifest the operator did not
+// name, and the outside manifest stays untouched.
+func TestRunConfinesReadsAndWritesToTheCatalogueRoot(t *testing.T) {
+	g := fixture.New(t)
+	fixture.Standard(t, g)
+	outside := fixture.CatalogCopy(t)
+	before := fixture.Manifest(t, outside, "fixture-cli")
+	root := t.TempDir()
+	if err := os.Symlink(filepath.Join(outside, "packages"), filepath.Join(root, "packages")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	var out bytes.Buffer
+	err := Run(context.Background(), fixtureOptions(g, root, "fixture-cli", true), &out)
+	if err == nil {
+		t.Fatalf("authoring followed a symlinked ancestor out of the catalogue root:\n%s", out.String())
+	}
+	if after := fixture.Manifest(t, outside, "fixture-cli"); !bytes.Equal(before, after) {
+		t.Fatal("a manifest outside the catalogue root was rewritten")
+	}
+}
+
+// TestRunRefusesToReplaceAManifestEditedDuringResolution (F09): the rename
+// into place happens only when the manifest still matches the snapshot that
+// was resolved; an author edit made while the resolver ran is kept and the
+// run fails instead of silently discarding it.
+func TestRunRefusesToReplaceAManifestEditedDuringResolution(t *testing.T) {
+	g := fixture.New(t)
+	const repo, tag = "fixture-org/fixture-attested", "v2.0.0"
+	asset := fixture.TarGz(t, "fixture-attested", []byte("#!/bin/sh\necho attested\n"))
+	bundle := []byte(`{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","invented":"bundle"}`)
+	g.Asset(repo, tag, "fixture-attested.tar.gz", asset, true)
+	g.Attestation(t, repo, fixture.Digest(asset), "/bundles/fixture-attested.sigstore.json", bundle)
+	root := fixture.CatalogCopy(t)
+	path := filepath.Join(root, "packages", "fixture-attested", "patronus.yaml")
+	edited := append(fixture.Manifest(t, root, "fixture-attested"), []byte("# edited by the author while the resolver ran\n")...)
+	// The attestation checker runs during resolution: the fixture uses that
+	// moment to stand in for a concurrent author edit.
+	checker := &fixtureEditingChecker{inner: &fixtureChecker{}, edit: func() {
+		if err := os.WriteFile(path, edited, 0o644); err != nil {
+			t.Error(err)
+		}
+	}}
+	opts := fixtureOptions(g, root, "fixture-attested", true)
+	opts.Attest = checker
+	var out bytes.Buffer
+	err := Run(context.Background(), opts, &out)
+	if err == nil || !strings.Contains(err.Error(), "changed") {
+		t.Fatalf("manifest edited during resolution was replaced: %v\n%s", err, out.String())
+	}
+	if after := fixture.Manifest(t, root, "fixture-attested"); !bytes.Equal(after, edited) {
+		t.Fatalf("the author's edit was lost:\n%s", after)
+	}
+}
+
+// fixtureEditingChecker runs an edit the first time it is asked to verify.
+type fixtureEditingChecker struct {
+	inner *fixtureChecker
+	edit  func()
+	done  bool
+}
+
+func (c *fixtureEditingChecker) Verify(bundle []byte, artifact string, locator pins.Attestation) (*provision.AttestationResult, error) {
+	if !c.done {
+		c.done = true
+		c.edit()
+	}
+	return c.inner.Verify(bundle, artifact, locator)
+}
+
+// TestParseChecksumsDistinguishesAbsentFromMalformed (F21, IM-16): a
+// checksum line names its whole file name (spaces included); a digest of
+// another algorithm's length is not a SHA-256 claim and is skipped; a
+// malformed SHA-256 claim (64 characters that are not all hex, or a 64-hex
+// digest with other junk) is an error, never silently absent.
+func TestParseChecksumsDistinguishesAbsentFromMalformed(t *testing.T) {
+	hex64 := strings.Repeat("ab", 32)
+	got, err := parseChecksums("checksums.txt", []byte(hex64+"  fixture cli-linux amd64.tar.gz\n"+strings.Repeat("cd", 16)+"  md5-only.tar.gz\n"+strings.Repeat("ef", 64)+"  sha512-only.tar.gz\nSHA512 (bsd.tar.gz) = "+strings.Repeat("ef", 64)+"\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := map[string]string{"fixture cli-linux amd64.tar.gz": hex64}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("entries = %v, want %v", got, want)
+	}
+	for _, bad := range []string{
+		strings.Repeat("ab", 31) + "zz  fixture-cli-linux-amd64.tar.gz\n",
+		"SHA256 (fixture-cli-linux-amd64.tar.gz) = " + strings.Repeat("ab", 31) + "zz\n",
+	} {
+		if _, err := parseChecksums("checksums.txt", []byte(bad)); err == nil || !strings.Contains(err.Error(), "malformed") {
+			t.Fatalf("malformed sha256 claim %q accepted: %v", bad, err)
+		}
+	}
+	// A sidecar with a malformed digest is likewise an error.
+	if _, err := parseChecksums("fixture-cli-linux-amd64.tar.gz.sha256", []byte(strings.Repeat("ab", 31)+"zz\n")); err == nil || !strings.Contains(err.Error(), "malformed") {
+		t.Fatalf("malformed sidecar accepted: %v", err)
+	}
+}
+
+// TestRunFailsOnMalformedPublisherChecksum (F21): a publisher checksum file
+// whose SHA-256 claim for the declared asset is malformed stops authoring;
+// the resolver never falls back to hashing the bytes as if the publisher had
+// published nothing.
+func TestRunFailsOnMalformedPublisherChecksum(t *testing.T) {
+	g := fixture.New(t)
+	fixture.Standard(t, g)
+	g.Checksums("fixture-org/fixture-cli", "v1.0.0", "fixture-cli_1.0.0_checksums.txt", []byte(strings.Repeat("ab", 31)+"zz  fixture-cli-linux-amd64.tar.gz\n"))
+	root := fixture.CatalogCopy(t)
+	before := fixture.Manifest(t, root, "fixture-cli")
+	var out bytes.Buffer
+	err := Run(context.Background(), fixtureOptions(g, root, "fixture-cli", true), &out)
+	if err == nil || !strings.Contains(err.Error(), "malformed") {
+		t.Fatalf("malformed publisher checksum became a pin: %v\n%s", err, out.String())
+	}
+	if after := fixture.Manifest(t, root, "fixture-cli"); !bytes.Equal(before, after) {
+		t.Fatal("manifest written despite the malformed checksum")
+	}
+}
+
+// TestRunEscapesEveryURLComponent (F23): repository file names and release
+// tags are placed into URLs as encoded path components, so a reserved
+// character in a file name ("#" would start a fragment) and a slash in a tag
+// address exactly the declared resource, never a neighbouring one.
+func TestRunEscapesEveryURLComponent(t *testing.T) {
+	g := fixture.New(t)
+	fixture.Standard(t, g)
+	const commit = "0123456789abcdef0123456789abcdef01234567"
+	wanted := []byte("#!/bin/sh\necho the declared file\n")
+	g.Raw("fixture-org/fixture-tk", commit, "bin/tk#1", wanted)
+	g.Raw("fixture-org/fixture-tk", commit, "bin/tk", []byte("#!/bin/sh\necho the neighbour a stray fragment would fetch\n"))
+	root := fixture.CatalogCopy(t)
+	tkPath := filepath.Join(root, "packages", "fixture-tk", "patronus.yaml")
+	tk := strings.Replace(string(fixture.Manifest(t, root, "fixture-tk")), "path: bin/tk", `path: "bin/tk#1"`, 1)
+	if err := os.WriteFile(tkPath, []byte(tk), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(context.Background(), fixtureOptions(g, root, "fixture-tk", true), &bytes.Buffer{}); err != nil {
+		t.Fatalf("repository file with a reserved character: %v", err)
+	}
+	set := fixtureDecode(t, root, "fixture-tk").From.Github.Pins
+	if set == nil || len(set.Pins) != 1 || set.Pins[0].SHA256 != fixture.Digest(wanted) || !strings.HasSuffix(set.Pins[0].URL, "/bin/tk%231") {
+		t.Fatalf("pin = %+v (want the declared file's digest %s and an encoded location)", set, fixture.Digest(wanted))
+	}
+
+	// A slash-bearing release tag: the release API and the download URLs carry
+	// it as one encoded component.
+	const repo, tag = "fixture-org/fixture-cli", "release/v1"
+	linux := fixture.TarGz(t, "fixture-cli", []byte("linux at release/v1"))
+	darwin := fixture.TarGz(t, "fixture-cli", []byte("darwin at release/v1"))
+	windows := fixture.Zip(t, "fixture-cli.exe", []byte("MZ windows at release/v1"))
+	g.Asset(repo, tag, "fixture-cli-linux-amd64.tar.gz", linux, true)
+	g.Asset(repo, tag, "fixture-cli-darwin-arm64.tar.gz", darwin, true)
+	g.Asset(repo, tag, "fixture-cli-windows-amd64.zip", windows, true)
+	cliPath := filepath.Join(root, "packages", "fixture-cli", "patronus.yaml")
+	cli := strings.Replace(string(fixture.Manifest(t, root, "fixture-cli")), "release: v1.0.0", "release: "+tag, 1)
+	if err := os.WriteFile(cliPath, []byte(cli), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	if err := Run(context.Background(), fixtureOptions(g, root, "fixture-cli", true), &out); err != nil {
+		t.Fatalf("slash-bearing tag: %v\n%s", err, out.String())
+	}
+	for _, p := range fixtureDecode(t, root, "fixture-cli").From.Github.Pins.Pins {
+		if !strings.Contains(p.URL, "/releases/download/release%2Fv1/") || p.Provenance.Ref != tag {
+			t.Fatalf("pin %s = %+v", p.Platform, p)
+		}
+	}
+	for _, req := range g.Requests() {
+		if strings.Contains(req, "/releases/tags/release/v1") || strings.Contains(req, "/releases/download/release/v1/") {
+			t.Fatalf("tag sent with an unencoded slash: %s", req)
+		}
+	}
+}
+
+// TestRunPreservesKnownDiscoveryWhenTheAPIIsIndeterminate (F22, IM-16): a
+// later authoring run whose attestations lookup fails (not a 404) keeps the
+// discovery previously recorded for the same digest instead of erasing it;
+// the warning says the check could not be repeated and the manifest stays
+// unchanged.
+func TestRunPreservesKnownDiscoveryWhenTheAPIIsIndeterminate(t *testing.T) {
+	g := fixture.New(t)
+	assets := fixture.Standard(t, g)
+	root := fixture.CatalogCopy(t)
+	if err := Run(context.Background(), fixtureOptions(g, root, "fixture-cli", true), &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	written := fixture.Manifest(t, root, "fixture-cli")
+	if set := fixtureDecode(t, root, "fixture-cli").From.Github.Pins; set.Attestations == nil || !set.Attestations.Discovered {
+		t.Fatalf("control: discovery not recorded: %+v", set.Attestations)
+	}
+	g.Status("/repos/fixture-org/fixture-cli/attestations/"+fixture.Digest(assets["linux/amd64"]), 500)
+	var out bytes.Buffer
+	if err := Run(context.Background(), fixtureOptions(g, root, "fixture-cli", true), &out); err != nil {
+		t.Fatalf("indeterminate discovery failed the run: %v\n%s", err, out.String())
+	}
+	if again := fixture.Manifest(t, root, "fixture-cli"); !bytes.Equal(written, again) {
+		t.Fatalf("indeterminate discovery rewrote the manifest:\n%s", out.String())
+	}
+	if set := fixtureDecode(t, root, "fixture-cli").From.Github.Pins; set.Attestations == nil || !set.Attestations.Discovered {
+		t.Fatalf("recorded discovery erased: %+v", set.Attestations)
+	}
+	if !strings.Contains(out.String(), "could not check") || !strings.Contains(out.String(), "unchanged") {
+		t.Fatalf("output lacks the indeterminate-check warning or the unchanged note:\n%s", out.String())
+	}
+}
+
+// TestRunAttestationLookupPaginatesAndNamesInlineOnlyEntries (T2 decision 8,
+// IM-16): the attestations API is read page by page until exhausted before
+// the result is treated as complete, and an entry that inlines its bundle
+// without a durable bundle_url is never silently skipped: it is named in the
+// diagnostic when no entry with a durable location verifies.
+func TestRunAttestationLookupPaginatesAndNamesInlineOnlyEntries(t *testing.T) {
+	const repo, tag = "fixture-org/fixture-attested", "v2.0.0"
+	asset := fixture.TarGz(t, "fixture-attested", []byte("#!/bin/sh\necho attested\n"))
+	bundle := []byte(`{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","invented":"bundle"}`)
+	inline := map[string]any{"repository_id": 42, "bundle": json.RawMessage(`{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","inline":true}`)}
+
+	g := fixture.New(t)
+	g.Asset(repo, tag, "fixture-attested.tar.gz", asset, true)
+	for i := 0; i < 100; i++ {
+		g.AttestationEntry(t, repo, fixture.Digest(asset), inline)
+	}
+	g.Attestation(t, repo, fixture.Digest(asset), "/bundles/fixture-attested.sigstore.json", bundle) // entry 101: second page
+	root := fixture.CatalogCopy(t)
+	opts := fixtureOptions(g, root, "fixture-attested", true)
+	checker := &fixtureChecker{}
+	opts.Attest = checker
+	var out bytes.Buffer
+	if err := Run(context.Background(), opts, &out); err != nil {
+		t.Fatalf("attestation on the second page not found: %v\n%s", err, out.String())
+	}
+	if loc := fixtureDecode(t, root, "fixture-attested").From.Github.Pins.Pins[0].Attestation; loc == nil || loc.BundleURL != g.URL()+"/bundles/fixture-attested.sigstore.json" {
+		t.Fatalf("locator = %+v", loc)
+	}
+	paged := false
+	for _, r := range g.Requests() {
+		if strings.Contains(r, "/attestations/") && strings.Contains(r, "page=2") {
+			paged = true
+		}
+	}
+	if !paged || len(checker.calls) != 1 {
+		t.Fatalf("resolver did not page through the listing (paged=%v, verifier calls=%d): %v", paged, len(checker.calls), g.Requests())
+	}
+
+	// Inline-only entries for a declared attestation: fail closed, naming them.
+	g2 := fixture.New(t)
+	g2.Asset(repo, tag, "fixture-attested.tar.gz", asset, true)
+	g2.AttestationEntry(t, repo, fixture.Digest(asset), inline)
+	root2 := fixture.CatalogCopy(t)
+	opts = fixtureOptions(g2, root2, "fixture-attested", true)
+	opts.Attest = &fixtureChecker{}
+	err := Run(context.Background(), opts, &out)
+	if err == nil || !strings.Contains(err.Error(), "bundle_url") || !strings.Contains(err.Error(), "inline") {
+		t.Fatalf("inline-only attestation entries silently skipped or unnamed: %v", err)
 	}
 }

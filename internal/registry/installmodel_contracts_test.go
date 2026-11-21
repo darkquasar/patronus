@@ -95,7 +95,7 @@ func TestIndexV3DecodeAndLegacyGuards(t *testing.T) {
 		t.Fatalf("round-trip changed the index:\n%s", data)
 	}
 	cat := back.ToCatalog()
-	if len(cat.Packages) != 1 || cat.Packages[0].Manifest.Name != "fixture-cli" || len(cat.Recipes) != 0 || cat.Artifacts[0].Source.TarballURL == "" {
+	if len(cat.Packages) != 1 || cat.Packages[0].Manifest.Name != "fixture-cli" || len(cat.Legacy.Recipes) != 0 || cat.Artifacts[0].Source.TarballURL == "" {
 		t.Fatalf("ToCatalog: %+v", cat)
 	}
 	if _, err := LoadIndex(data); err == nil || !strings.Contains(err.Error(), "upgrade patronus") {

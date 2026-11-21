@@ -37,6 +37,7 @@ const (
 	ReasonFamily   = "family"   // the referenced item has another family
 	ReasonOrigin   = "origin"   // the installer segment names an undeclared origin
 	ReasonCycle    = "cycle"    // the edge closes a dependency cycle
+	ReasonExcluded = "excluded" // the edge reaches an item the caller excluded (profile `without`)
 )
 
 // InstallModelError is a typed requires-graph fault. Item and Source label the
@@ -80,8 +81,22 @@ func (e *InstallModelError) Unwrap() error { return e.Err }
 // an invalid, dangling or family-mismatched reference, an undeclared installer
 // segment or a cycle fails with an InstallModelError.
 func ExpandInstallModel(seeds []string, items InstallModelLookup) ([]string, error) {
-	w := &installModelWalk{items: items, onStack: map[string]bool{}, done: map[string]bool{}}
+	return ExpandInstallModelExcluding(seeds, nil, items)
+}
+
+// ExpandInstallModelExcluding is ExpandInstallModel with exclusions: an
+// excluded seed is dropped, an excluded item is never reached, and an edge
+// from a retained item to an excluded one is an InstallModelError with
+// ReasonExcluded naming the requirer.
+func ExpandInstallModelExcluding(seeds, excluded []string, items InstallModelLookup) ([]string, error) {
+	w := &installModelWalk{items: items, onStack: map[string]bool{}, done: map[string]bool{}, excluded: make(map[string]bool, len(excluded))}
+	for _, e := range excluded {
+		w.excluded[e] = true
+	}
 	for _, s := range seeds {
+		if w.excluded[s] {
+			continue
+		}
 		if _, ok := items(s); !ok {
 			return nil, &InstallModelError{Reason: ReasonUnknown, Item: s}
 		}
@@ -112,11 +127,12 @@ func ValidateInstallModel(names []string, items InstallModelLookup) error {
 }
 
 type installModelWalk struct {
-	items   InstallModelLookup
-	onStack map[string]bool
-	done    map[string]bool
-	stack   []string
-	order   []string
+	items    InstallModelLookup
+	onStack  map[string]bool
+	done     map[string]bool
+	excluded map[string]bool
+	stack    []string
+	order    []string
 }
 
 func (w *installModelWalk) visit(name string) error {
@@ -130,6 +146,9 @@ func (w *installModelWalk) visit(name string) error {
 		req, err := checkInstallModelEdge(name, it, text, w.items)
 		if err != nil {
 			return err
+		}
+		if w.excluded[req.Name] {
+			return &InstallModelError{Reason: ReasonExcluded, Item: name, Family: it.Family, Source: it.Source, Requirement: text, Detail: fmt.Sprintf("%s is excluded by the profile (without), yet %s requires it; drop the requirer or the exclusion", req.Name, name)}
 		}
 		if w.onStack[req.Name] {
 			start := 0

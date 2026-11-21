@@ -11,6 +11,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/darkquasar/patronus/internal/diff"
 	"github.com/darkquasar/patronus/internal/manifest"
 	"github.com/darkquasar/patronus/internal/nativepi"
 	"github.com/darkquasar/patronus/internal/pins"
@@ -68,8 +69,17 @@ func TestInstallModelCatalogContent(t *testing.T) {
 		seen[n] = true
 	}
 
+	// A supplied fixture must hold the sections it claims to exercise: a
+	// section directory that exists yet loads nothing is a misnamed or empty
+	// fixture, not a passing catalogue (F18).
+	for section, loaded := range map[string]int{"artifacts": len(cat.Artifacts), "packages": len(cat.Packages), "profiles": len(cat.Profiles), "plugins": len(cat.Plugins)} {
+		if _, err := os.Stat(filepath.Join(root, section)); err == nil && loaded == 0 {
+			t.Errorf("section %s exists under %s but loaded no items", section, root)
+		}
+	}
+
 	implied := map[string]bool{}
-	for _, o := range manifest.OriginNames {
+	for _, o := range manifest.OriginList() {
 		if n := manifest.ImpliedNeed(o); n != "" {
 			implied[n] = true
 		}
@@ -81,7 +91,7 @@ func TestInstallModelCatalogContent(t *testing.T) {
 		// the author order covers it.
 		for _, o := range m.From.Declared() {
 			if !manifest.KnownOrigin(o) {
-				t.Errorf("package %s declares origin %q outside the implemented vocabulary (%s)", m.Name, o, strings.Join(manifest.OriginNames, ", "))
+				t.Errorf("package %s declares origin %q outside the implemented vocabulary (%s)", m.Name, o, strings.Join(manifest.OriginList(), ", "))
 			}
 		}
 		// All pins marked (I-2).
@@ -100,6 +110,12 @@ func TestInstallModelCatalogContent(t *testing.T) {
 				if pin.Integrity == "" {
 					t.Errorf("package %s: pin %s lacks its integrity mark", m.Name, pin.Name())
 				}
+			}
+			// IM-16: publisher attestations were discovered but the manifest
+			// does not require them; surfaced here as the repeatable warning
+			// the offline check owes the maintainer (F22).
+			if set.Attestations != nil && set.Attestations.Discovered && !set.Attestations.Declared {
+				t.Logf("warning: package %s: publisher attestations exist for its %s pins but the manifest does not declare them; add from.github.attestations to require verification", m.Name, origin)
 			}
 		}
 		// All runnable references exact (IM-10).
@@ -132,9 +148,13 @@ func TestInstallModelCatalogContent(t *testing.T) {
 		}
 	}
 
-	// No leftover recipe manifests anywhere under the root.
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+	// No leftover recipe manifests anywhere under the root; a walk or read
+	// failure is a harness failure, never an empty result (F18).
+	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
 			return nil
 		}
 		if ext := filepath.Ext(d.Name()); ext != ".yaml" && ext != ".yml" {
@@ -142,7 +162,7 @@ func TestInstallModelCatalogContent(t *testing.T) {
 		}
 		data, err := os.ReadFile(path)
 		if err != nil {
-			return nil
+			return err
 		}
 		var head struct {
 			Family manifest.Family `yaml:"family"`
@@ -152,12 +172,19 @@ func TestInstallModelCatalogContent(t *testing.T) {
 			t.Errorf("recipe manifest left in the catalogue: %s", rel)
 		}
 		return nil
-	})
+	}); err != nil {
+		t.Errorf("walking %s: %v", root, err)
+	}
 
 	// Every profile resolves for each of its targets, leaves no declared layer
-	// hollow, and its closure plans without conflicts or blocks when every
-	// host tool is present.
-	harnesses := sortedKeys(manifest.FlavourTools)
+	// hollow, and its closure plans without conflicts or blocks under the
+	// harness's stated assumptions: every host tool present, the machine-wide
+	// destinations writable, on each supported platform (a package declared
+	// for other platforms is allowed its platform block there; any other
+	// block is a catalogue fault).
+	harnesses := manifest.FlavourToolList()
+	writable := true
+	allPresent := func(string) bool { return true }
 	for _, p := range cat.Profiles {
 		prof := p.Manifest
 		targets := []string(prof.Targets)
@@ -187,13 +214,18 @@ func TestInstallModelCatalogContent(t *testing.T) {
 			if len(r.Items) == 0 {
 				continue
 			}
-			plan, err := provision.Prepare(cat, provision.Request{Target: target, Scope: provision.ScopeGlobal, Seeds: r.Names(), Choices: r.Choices})
-			if err != nil {
-				t.Errorf("profile %s for %s: closure does not plan: %v", prof.Name, target, err)
-				continue
-			}
-			for _, b := range plan.Blocked() {
-				t.Errorf("profile %s for %s: %s blocked with every host tool present: %s", prof.Name, target, b.Member.Name, b.Blocked.Detail)
+			for _, platform := range manifest.PlatformList() {
+				plan, err := provision.Prepare(cat, provision.Request{Target: target, Scope: provision.ScopeGlobal, Platform: platform, Seeds: r.Names(), Excluded: r.Excluded, Sources: r.Sources(), Choices: r.Choices, Present: allPresent, GlobalWritable: &writable})
+				if err != nil {
+					t.Errorf("profile %s for %s on %s: closure does not plan: %v", prof.Name, target, platform, err)
+					continue
+				}
+				for _, b := range plan.Blocked() {
+					if b.Blocked.Reason == diff.BlockPlatform {
+						continue
+					}
+					t.Errorf("profile %s for %s on %s: %s blocked with every host tool present: %s", prof.Name, target, platform, b.Member.Name, b.Blocked.Detail)
+				}
 			}
 		}
 	}
@@ -235,15 +267,6 @@ func declaredSlots(p *manifest.InstallModelProfile) []string {
 	}
 	if !l.Memory.IsZero() {
 		out = append(out, "memory")
-	}
-	sort.Strings(out)
-	return out
-}
-
-func sortedKeys(m map[string]bool) []string {
-	out := make([]string, 0, len(m))
-	for k := range m {
-		out = append(out, k)
 	}
 	sort.Strings(out)
 	return out

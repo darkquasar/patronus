@@ -285,3 +285,27 @@ func TestIntegrityEncodingV1Golden(t *testing.T) {
 		t.Fatalf("per-pin marks changed the set mark: %s %v", again, err)
 	}
 }
+
+// TestMarkCopiesEveryMutableMember (style 2): Mark returns a set that shares
+// nothing mutable with its input: editing the input's platforms, a pin's
+// attestation locator or the set's attestation declaration afterwards leaves
+// the marked set, and therefore its validity, untouched.
+func TestMarkCopiesEveryMutableMember(t *testing.T) {
+	in := PinSet{Encoding: EncodingVersion, Origin: "github", Identity: "fixture-org/fixture-cli", Platforms: []string{"linux/amd64"},
+		Attestations: &AttestationDeclaration{Declared: true, Repository: "fixture-org/fixture-cli", Workflow: ".github/workflows/release.yml"},
+		Pins: []Pin{{Platform: "linux/amd64", URL: "https://fixture.invalid/a.tar.gz", SHA256: "sha256:" + strings.Repeat("11", 32), Provenance: Provenance{Method: MethodChecksums, Ref: "v1", Retrieved: "2026-11-21"},
+			Attestation: &Attestation{BundleURL: "https://fixture.invalid/a.sigstore.json", BundleSHA256: "sha256:" + strings.Repeat("22", 32), Format: "application/vnd.dev.sigstore.bundle.v0.3+json", Repository: "fixture-org/fixture-cli", Workflow: ".github/workflows/release.yml"}}}}
+	marked, err := Mark(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.Platforms[0] = "windows/amd64"
+	in.Pins[0].Attestation.Repository = "other-org/other"
+	in.Attestations.Workflow = ".github/workflows/nightly.yml"
+	if marked.Platforms[0] != "linux/amd64" || marked.Pins[0].Attestation.Repository != "fixture-org/fixture-cli" || marked.Attestations.Workflow != ".github/workflows/release.yml" {
+		t.Fatalf("marked set shares mutable members with its input: %+v", marked)
+	}
+	if err := ValidateIntegrity(marked); err != nil {
+		t.Fatalf("marked set invalidated by editing the input: %v", err)
+	}
+}

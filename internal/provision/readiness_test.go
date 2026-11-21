@@ -1,6 +1,7 @@
 package provision
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"strings"
@@ -44,10 +45,10 @@ func readinessCatalog(t *testing.T) *registry.InstallModelCatalog {
 		Commands:  []manifest.CommandExport{{Name: "fixture-scan"}},
 	}
 	return &registry.InstallModelCatalog{
-		Catalog: registry.Catalog{Packages: []registry.PackageEntry{
+		Packages: []registry.PackageEntry{
 			{Manifest: &cli, Source: registry.Source{LocalDir: "/fixture/packages/fixture-cli"}},
 			{Manifest: &scan, Source: registry.Source{LocalDir: "/fixture/packages/fixture-scan"}},
-		}},
+		},
 		Artifacts: []registry.InstallModelArtifactEntry{
 			art("fixture-mcp", manifest.TypeMcp, []string{"package:fixture-cli:brew"}, []string{"git"}, []string{"fixture-viewer"}),
 			art("fixture-hook", manifest.TypeHook, []string{"package:fixture-scan"}, []string{"git"}, nil),
@@ -56,8 +57,10 @@ func readinessCatalog(t *testing.T) *registry.InstallModelCatalog {
 	}
 }
 
+func boolPtr(b bool) *bool { return &b }
+
 func readinessRequest(seeds ...string) Request {
-	return Request{Target: "claude", Scope: ScopeProject, Platform: "linux/amd64", Seeds: seeds, Present: selectPresent("git", "npm", "brew", "mise", "docker", "fixture-viewer")}
+	return Request{Target: "claude", Scope: ScopeProject, Platform: "linux/amd64", Seeds: seeds, Present: selectPresent("git", "npm", "brew", "mise", "docker", "fixture-viewer"), GlobalWritable: boolPtr(true)}
 }
 
 func readinessItem(t *testing.T, plan *Plan, name string) Item {
@@ -205,7 +208,7 @@ func TestPreparePackageIntentCarriesProvenance(t *testing.T) {
 		t.Fatalf("chosen provenance: %+v", cli.Chosen)
 	}
 	in := cli.Intent
-	if in.Package != "fixture-cli" || in.Origin != manifest.OriginMise || in.Reference != "fixture-cli@1.0.0" || in.Placement != "" || !in.Pending || in.Platform != "linux/amd64" {
+	if in.Package != "fixture-cli" || in.Origin != manifest.OriginMise || in.Reference != "fixture-cli@1.0.0" || in.Placement != "" || in.Pending || in.Platform != "linux/amd64" {
 		t.Fatalf("intent: %+v", in)
 	}
 	if len(in.Commands) != 1 || !in.Commands[0].Pending || in.Commands[0].String() != "{package:fixture-cli:command}" {
@@ -251,7 +254,7 @@ func TestPrepareLocksAndCrossScopeEffects(t *testing.T) {
 		t.Fatalf("lock selection = %+v, want %+v", plan.Lock, wantLock)
 	}
 	wantEffects := []Effect{
-		{Scope: ScopeGlobal, Family: manifest.FamilyPackage, Name: "fixture-scan", Action: EffectInstall},
+		{Scope: ScopeGlobal, Family: manifest.FamilyPackage, Name: "fixture-scan", Action: EffectInstall, Origin: manifest.OriginGithub},
 		{Scope: ScopeGlobal, Family: manifest.FamilyPackage, Name: "fixture-scan", Action: EffectRegisterDependent, Dependent: "fixture-hook"},
 		{Scope: ScopeProject, Family: manifest.FamilyArtifact, Name: "fixture-hook", Action: EffectInstall},
 	}
@@ -279,5 +282,187 @@ func TestPrepareLocksAndCrossScopeEffects(t *testing.T) {
 func TestPrepareFailsOnGraphFaults(t *testing.T) {
 	if _, err := Prepare(readinessCatalog(t), readinessRequest("fixture-nope")); err == nil || !strings.Contains(err.Error(), "fixture-nope") {
 		t.Fatalf("unknown seed: %v", err)
+	}
+}
+
+// TestPrepareRequiresConcreteHostFacts (F10, IM-21): an actionable plan needs
+// the host facts it reasons from. A request without a presence probe, a
+// concrete host platform or an explicit answer about machine-wide write
+// permission is refused; an answer of "not writable" keeps the plan visible
+// but blocks every machine-wide package effect with a typed block.
+func TestPrepareRequiresConcreteHostFacts(t *testing.T) {
+	cases := map[string]func(r *Request){
+		"presence": func(r *Request) { r.Present = nil },
+		"platform": func(r *Request) { r.Platform = "" },
+		"writable": func(r *Request) { r.GlobalWritable = nil },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			req := readinessRequest("fixture-hook")
+			mutate(&req)
+			_, err := Prepare(readinessCatalog(t), req)
+			var re *RequestError
+			if !errors.As(err, &re) || !strings.Contains(err.Error(), name) {
+				t.Fatalf("Prepare without %s = %v, want RequestError naming it", name, err)
+			}
+		})
+	}
+	req := readinessRequest("fixture-hook")
+	req.GlobalWritable = boolPtr(false)
+	plan, err := Prepare(readinessCatalog(t), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan := readinessItem(t, plan, "fixture-scan")
+	if scan.Blocked == nil || scan.Blocked.Reason != diff.BlockOwnership || !strings.Contains(scan.Blocked.Detail, "writable") || scan.Intent.Blocked != scan.Blocked {
+		t.Fatalf("unwritable global destination did not block the package: %+v", scan.Blocked)
+	}
+	if err := scan.Blocked.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if readinessItem(t, plan, "fixture-hook").Blocked != nil {
+		t.Fatalf("project-scope artifact blocked by the global permission: %+v", readinessItem(t, plan, "fixture-hook").Blocked)
+	}
+}
+
+// TestPrepareRejectsChoicesOutsideThePlan (F11, IM-25): an explicit
+// command-line choice that names a package the plan does not contain, or an
+// item that is not a package, is a selection error, never silently ignored.
+func TestPrepareRejectsChoicesOutsideThePlan(t *testing.T) {
+	req := readinessRequest("fixture-hook") // closure: fixture-scan, fixture-hook
+	req.Choices = []Choice{{Package: "fixture-cli", Origin: manifest.OriginBrew, Level: LevelCLI, Owner: "--origin fixture-cli=brew"}}
+	_, err := Prepare(readinessCatalog(t), req)
+	var se *SelectionError
+	if !errors.As(err, &se) || se.Reason != ReasonUnmatched || !strings.Contains(err.Error(), "fixture-cli") || !strings.Contains(err.Error(), "--origin fixture-cli=brew") {
+		t.Fatalf("unmatched cli choice: %v", err)
+	}
+	req.Choices = []Choice{{Package: "fixture-hook", Origin: manifest.OriginBrew, Level: LevelCLI, Owner: "--origin fixture-hook=brew"}}
+	if _, err := Prepare(readinessCatalog(t), req); !errors.As(err, &se) || se.Reason != ReasonUnmatched || !strings.Contains(err.Error(), "fixture-hook") {
+		t.Fatalf("choice naming an artifact: %v", err)
+	}
+}
+
+// TestPrepareHonoursProfileExclusions (F13): names a profile subtracted with
+// `without` are never pulled back by dependency expansion; a retained item
+// whose required dependency was excluded is diagnosed naming both.
+func TestPrepareHonoursProfileExclusions(t *testing.T) {
+	req := readinessRequest("fixture-hook")
+	req.Excluded = []string{"fixture-cli"} // nothing retained requires it
+	plan, err := Prepare(readinessCatalog(t), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := plan.Names(); !reflect.DeepEqual(got, []string{"fixture-scan", "fixture-hook"}) {
+		t.Fatalf("plan = %v", got)
+	}
+	req.Excluded = []string{"fixture-scan"} // fixture-hook requires it
+	_, err = Prepare(readinessCatalog(t), req)
+	var re *RequirementError
+	if !errors.As(err, &re) || !strings.Contains(err.Error(), "fixture-hook") || !strings.Contains(err.Error(), "fixture-scan") || !strings.Contains(err.Error(), "exclud") {
+		t.Fatalf("excluded required dependency: %v", err)
+	}
+}
+
+// TestPrepareCarriesLockSourceThroughClosure (F14, IM-33): the exact lock
+// source of a sourced item travels from profile resolution through the
+// closure into the lock selection; catalogue items keep "registry".
+func TestPrepareCarriesLockSourceThroughClosure(t *testing.T) {
+	req := readinessRequest("fixture-hook")
+	req.Sources = map[string]string{"fixture-hook": "file:/invented/fixture-hook"}
+	plan, err := Prepare(readinessCatalog(t), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, ls := range plan.Lock {
+		got[ls.Name] = ls.Source
+	}
+	if want := map[string]string{"fixture-scan": "registry", "fixture-hook": "file:/invented/fixture-hook"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("lock sources = %v, want %v", got, want)
+	}
+}
+
+// TestPlanReferenceMatchesDelegatedObservation (F15, IM-13, IM-33): for every
+// delegated manager the reference the plan and lock render is the reference
+// the adapter executes, observes and records, so T5-T7 compare them directly.
+func TestPlanReferenceMatchesDelegatedObservation(t *testing.T) {
+	for _, tc := range delegatedCases() {
+		t.Run(tc.origin, func(t *testing.T) {
+			pkg := delegatedPackage()
+			cat := &registry.InstallModelCatalog{Packages: []registry.PackageEntry{{Manifest: &pkg}}}
+			req := Request{Target: "claude", Scope: ScopeProject, Platform: "linux/arm64", Seeds: []string{pkg.Name}, Present: func(string) bool { return true }, GlobalWritable: boolPtr(true),
+				Choices: []Choice{{Package: pkg.Name, Origin: tc.origin, Level: LevelCLI, Owner: "--origin"}}}
+			plan, err := Prepare(cat, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := newDelegatedRecorder()
+			tc.script(t, rec)
+			acq, err := (&DelegatedObtainer{Runner: rec, FS: tc.fs}).Obtain(context.Background(), delegatedRequest(tc.origin, true))
+			if err != nil {
+				t.Fatal(err)
+			}
+			it := readinessItem(t, plan, pkg.Name)
+			if it.Intent.Reference != acq.Observation.Reference || plan.Lock[0].Reference != acq.Observation.Reference {
+				t.Fatalf("plan %q / lock %q differ from the observed reference %q", it.Intent.Reference, plan.Lock[0].Reference, acq.Observation.Reference)
+			}
+		})
+	}
+}
+
+// TestPrepareDerivesPlacementAndSwitchEffectsFromChosenOrigin (F16, IM-26):
+// placement and pending classification follow the origin actually chosen, so
+// choosing a manager on a github/brew package yields no placement intent; a
+// confirmed switch candidate shows the old origin's removal and the new
+// origin's install as distinct effects instead of "existing".
+func TestPrepareDerivesPlacementAndSwitchEffectsFromChosenOrigin(t *testing.T) {
+	cat := readinessCatalog(t)
+	scan := cat.FindPackage("fixture-scan").Manifest
+	scan.From.Brew = &manifest.BrewOrigin{Formula: "fixture-scan"}
+	scan.Prefer = []string{manifest.OriginGithub, manifest.OriginBrew}
+	req := readinessRequest("fixture-hook")
+	req.Choices = []Choice{{Package: "fixture-scan", Origin: manifest.OriginBrew, Level: LevelCLI, Owner: "--origin fixture-scan=brew"}}
+	plan, err := Prepare(cat, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := readinessItem(t, plan, "fixture-scan").Intent
+	if in.Origin != manifest.OriginBrew || in.Placement != "" || in.Pending || in.Reference != "fixture-scan" {
+		t.Fatalf("brew choice on a github/brew package: %+v", in)
+	}
+	if ls := plan.Lock[0]; ls.Origin != manifest.OriginBrew || ls.PinDigest != "" {
+		t.Fatalf("lock for the brew choice: %+v", ls)
+	}
+	req.Choices = nil
+	plan, err = Prepare(cat, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if in := readinessItem(t, plan, "fixture-scan").Intent; in.Origin != manifest.OriginGithub || in.Placement != manifest.PlacementBinary || !in.Pending {
+		t.Fatalf("github author order: %+v", in)
+	}
+
+	sw := readinessRequest("fixture-skill")
+	sw.Recorded = map[string]string{"fixture-cli": manifest.OriginNpm}
+	sw.Choices = []Choice{{Package: "fixture-cli", Origin: manifest.OriginMise, Level: LevelProfile, Owner: "profile fixture-core"}}
+	plan, err = Prepare(readinessCatalog(t), sw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cli []Effect
+	for _, e := range plan.Effects {
+		if e.Name == "fixture-cli" && e.Action != EffectRegisterDependent {
+			cli = append(cli, e)
+		}
+	}
+	want := []Effect{
+		{Scope: ScopeGlobal, Family: manifest.FamilyPackage, Name: "fixture-cli", Action: EffectSwitchRemove, Origin: manifest.OriginNpm},
+		{Scope: ScopeGlobal, Family: manifest.FamilyPackage, Name: "fixture-cli", Action: EffectSwitchInstall, Origin: manifest.OriginMise},
+	}
+	if !reflect.DeepEqual(cli, want) {
+		t.Fatalf("switch effects = %+v, want %+v", cli, want)
+	}
+	if sel := readinessItem(t, plan, "fixture-cli").Selection; sel.Recorded != manifest.OriginNpm {
+		t.Fatalf("selection does not carry the recorded origin: %+v", sel)
 	}
 }

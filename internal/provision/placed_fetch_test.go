@@ -102,3 +102,29 @@ func TestDefaultPlacedFetcherIsProxyAwareAndBounded(t *testing.T) {
 		t.Fatalf("redirect bound = %d", PlacedMaxRedirects)
 	}
 }
+
+// TestPlacedFetcherSharesOneBoundedProductionTransport (F26): every default
+// fetcher, and a fetcher built with a nil transport, uses one shared
+// production transport whose idle connections time out and are bounded, so
+// repeated acquisitions retain neither connections nor transport goroutines;
+// per-request cancellation and injected transports are unchanged.
+func TestPlacedFetcherSharesOneBoundedProductionTransport(t *testing.T) {
+	a, b := DefaultPlacedFetcher(), DefaultPlacedFetcher()
+	if a.Transport != b.Transport {
+		t.Fatal("default fetchers allocate separate transports")
+	}
+	tr, ok := a.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("transport %T", a.Transport)
+	}
+	if tr.IdleConnTimeout <= 0 || tr.MaxIdleConns <= 0 || tr.MaxIdleConnsPerHost <= 0 || tr.Proxy == nil {
+		t.Fatalf("production transport is unbounded: idle %v max %d per-host %d proxy %v", tr.IdleConnTimeout, tr.MaxIdleConns, tr.MaxIdleConnsPerHost, tr.Proxy != nil)
+	}
+	if (&PlacedFetcher{}).transport() != a.Transport {
+		t.Fatal("nil transport allocates a transport per fetch")
+	}
+	injected := &http.Transport{}
+	if (&PlacedFetcher{Transport: injected}).transport() != injected {
+		t.Fatal("injected transport replaced")
+	}
+}

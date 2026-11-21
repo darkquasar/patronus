@@ -115,3 +115,26 @@ func TestCloseReportsGraphFaultsWithSourceLabels(t *testing.T) {
 		t.Fatalf("unknown seed: %v", err)
 	}
 }
+
+// TestCloseExcludingPrunesAndDiagnosesRequiredExclusions (F13): excluded names
+// are neither seeds nor pulled back through edges; a retained item that
+// requires an excluded dependency is a typed graph fault naming both.
+func TestCloseExcludingPrunesAndDiagnosesRequiredExclusions(t *testing.T) {
+	members, err := CloseExcluding([]string{"fixture-skill", "fixture-hook"}, []string{"fixture-hook"}, closureItems())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, m := range members {
+		names = append(names, m.Name)
+	}
+	if want := []string{"fixture-scan", "fixture-cli", "fixture-mcp", "fixture-skill"}; !reflect.DeepEqual(names, want) {
+		t.Fatalf("members = %v, want %v", names, want)
+	}
+	_, err = CloseExcluding([]string{"fixture-hook"}, []string{"fixture-cli"}, closureItems())
+	var re *RequirementError
+	var ge *requires.InstallModelError
+	if !errors.As(err, &re) || !errors.As(err, &ge) || ge.Reason != requires.ReasonExcluded || !strings.Contains(err.Error(), "artifact fixture-hook") || !strings.Contains(err.Error(), "fixture-cli") {
+		t.Fatalf("excluded required dependency: %v", err)
+	}
+}

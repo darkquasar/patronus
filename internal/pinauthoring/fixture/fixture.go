@@ -17,9 +17,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -44,8 +46,8 @@ type GitHub struct {
 	checksums map[string]map[string][]byte
 	// per repository and commit: path -> bytes
 	raw map[string][]byte
-	// attestations: "repo|sha256:hex" -> API response
-	attestations map[string][]byte
+	// attestations: "repo|sha256:hex" -> API entries, served in pages
+	attestations map[string][]json.RawMessage
 	// bundles by path
 	bundles map[string][]byte
 	// statuses forces an HTTP status for a path
@@ -57,7 +59,7 @@ func New(t *testing.T) *GitHub {
 	t.Helper()
 	g := &GitHub{
 		assets: map[string]map[string][]byte{}, metadata: map[string]map[string]string{}, checksums: map[string]map[string][]byte{},
-		raw: map[string][]byte{}, attestations: map[string][]byte{}, bundles: map[string][]byte{}, statuses: map[string]int{},
+		raw: map[string][]byte{}, attestations: map[string][]json.RawMessage{}, bundles: map[string][]byte{}, statuses: map[string]int{},
 	}
 	g.Server = httptest.NewTLSServer(http.HandlerFunc(g.serve))
 	t.Cleanup(g.Server.Close)
@@ -103,20 +105,29 @@ func (g *GitHub) Raw(repo, commit, path string, data []byte) {
 	g.raw[repo+"/"+commit+"/"+path] = data
 }
 
-// Attestation publishes an attestations API answer for an artifact digest:
-// bundle_url points at bundlePath served with bundle bytes.
+// Attestation publishes one attestations API entry for an artifact digest:
+// bundle_url points at bundlePath served with bundle bytes, and the bundle is
+// also inlined as GitHub does.
 func (g *GitHub) Attestation(t *testing.T, repo, digest, bundlePath string, bundle []byte) {
 	t.Helper()
-	resp, err := json.Marshal(map[string]any{"attestations": []map[string]any{{
+	g.AttestationEntry(t, repo, digest, map[string]any{
 		"repository_id": 42,
 		"bundle_url":    g.URL() + bundlePath,
 		"bundle":        json.RawMessage(bundle),
-	}}})
+	})
+	g.bundles[bundlePath] = bundle
+}
+
+// AttestationEntry appends one raw attestations API entry (any shape, for
+// example an inline bundle without bundle_url) for an artifact digest. The
+// API serves entries in pages of per_page (default 30, at most 100).
+func (g *GitHub) AttestationEntry(t *testing.T, repo, digest string, entry map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(entry)
 	if err != nil {
 		t.Fatal(err)
 	}
-	g.attestations[repo+"|"+digest] = resp
-	g.bundles[bundlePath] = bundle
+	g.attestations[repo+"|"+digest] = append(g.attestations[repo+"|"+digest], raw)
 }
 
 // Status forces a status for a path (e.g. 500 on the attestations endpoint).
@@ -124,44 +135,59 @@ func (g *GitHub) Status(path string, status int) { g.statuses[path] = status }
 
 func (g *GitHub) serve(w http.ResponseWriter, r *http.Request) {
 	g.mu.Lock()
-	g.requests = append(g.requests, r.URL.Path)
+	g.requests = append(g.requests, r.URL.RequestURI()) // as sent on the wire, query included
 	g.mu.Unlock()
 	if s, ok := g.statuses[r.URL.Path]; ok {
 		http.Error(w, http.StatusText(s), s)
 		return
 	}
-	path := strings.TrimPrefix(r.URL.Path, "/")
+	// Routing works on the escaped path, as GitHub does: a tag containing a
+	// slash arrives as one %2F-encoded segment and a file name's reserved
+	// characters arrive encoded, so each segment is decoded on its own.
+	path := strings.TrimPrefix(r.URL.EscapedPath(), "/")
 	switch {
 	case strings.HasPrefix(path, "repos/"):
 		g.serveAPI(w, r, strings.TrimPrefix(path, "repos/"))
 	case strings.Contains(path, "/releases/download/"):
 		i := strings.Index(path, "/releases/download/")
-		repo := path[:i]
+		repo := unescapeSegments(path[:i])
 		rest := strings.SplitN(path[i+len("/releases/download/"):], "/", 2)
 		if len(rest) != 2 {
 			http.NotFound(w, r)
 			return
 		}
-		data, ok := g.assets[releaseKey(repo, rest[0])][rest[1]]
+		data, ok := g.assets[releaseKey(repo, unescapeSegments(rest[0]))][unescapeSegments(rest[1])]
 		if !ok {
 			http.NotFound(w, r)
 			return
 		}
 		w.Write(data)
 	case strings.HasPrefix(path, "bundles/"):
-		data, ok := g.bundles["/"+path]
+		data, ok := g.bundles["/"+unescapeSegments(path)]
 		if !ok {
 			http.NotFound(w, r)
 			return
 		}
 		w.Write(data)
 	default:
-		if data, ok := g.raw[path]; ok {
+		if data, ok := g.raw[unescapeSegments(path)]; ok {
 			w.Write(data)
 			return
 		}
 		http.NotFound(w, r)
 	}
+}
+
+// unescapeSegments decodes each percent-encoded path segment, keeping the
+// segment boundaries of the escaped path.
+func unescapeSegments(p string) string {
+	parts := strings.Split(p, "/")
+	for i, part := range parts {
+		if u, err := url.PathUnescape(part); err == nil {
+			parts[i] = u
+		}
+	}
+	return strings.Join(parts, "/")
 }
 
 func (g *GitHub) serveAPI(w http.ResponseWriter, r *http.Request, path string) {
@@ -172,7 +198,7 @@ func (g *GitHub) serveAPI(w http.ResponseWriter, r *http.Request, path string) {
 	switch {
 	case strings.Contains(path, "/releases/tags/"):
 		i := strings.Index(path, "/releases/tags/")
-		repo, tag := path[:i], path[i+len("/releases/tags/"):]
+		repo, tag := unescapeSegments(path[:i]), unescapeSegments(path[i+len("/releases/tags/"):])
 		assets, ok := g.assets[releaseKey(repo, tag)]
 		if !ok {
 			http.NotFound(w, r)
@@ -180,7 +206,7 @@ func (g *GitHub) serveAPI(w http.ResponseWriter, r *http.Request, path string) {
 		}
 		var list []map[string]any
 		for name, data := range assets {
-			entry := map[string]any{"name": name, "browser_download_url": g.URL() + "/" + repo + "/releases/download/" + tag + "/" + name, "size": len(data)}
+			entry := map[string]any{"name": name, "browser_download_url": g.URL() + "/" + repo + "/releases/download/" + url.PathEscape(tag) + "/" + url.PathEscape(name), "size": len(data)}
 			if d, ok := g.metadata[releaseKey(repo, tag)][name]; ok {
 				entry["digest"] = d
 			}
@@ -189,13 +215,22 @@ func (g *GitHub) serveAPI(w http.ResponseWriter, r *http.Request, path string) {
 		json.NewEncoder(w).Encode(map[string]any{"tag_name": tag, "assets": list})
 	case strings.Contains(path, "/attestations/"):
 		i := strings.Index(path, "/attestations/")
-		repo, digest := path[:i], path[i+len("/attestations/"):]
-		resp, ok := g.attestations[repo+"|"+digest]
+		repo, digest := unescapeSegments(path[:i]), unescapeSegments(path[i+len("/attestations/"):])
+		entries, ok := g.attestations[repo+"|"+digest]
 		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		w.Write(resp)
+		perPage, page := 30, 1
+		if v, err := strconv.Atoi(r.URL.Query().Get("per_page")); err == nil && v > 0 {
+			perPage = min(v, 100)
+		}
+		if v, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && v > 0 {
+			page = v
+		}
+		start := min((page-1)*perPage, len(entries))
+		end := min(start+perPage, len(entries))
+		json.NewEncoder(w).Encode(map[string]any{"attestations": entries[start:end]})
 	default:
 		http.NotFound(w, r)
 	}

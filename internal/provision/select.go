@@ -50,15 +50,12 @@ func decide(pkg manifest.Package, recorded string, choices []Choice, preferences
 		return decision{}, err
 	}
 
-	if recorded != "" && !pkg.From.Has(recorded) {
-		stale := Choice{Package: pkg.Name, Origin: recorded, Level: LevelRecorded, Owner: "installation record"}
-		return decision{}, &SelectionError{Package: pkg.Name, Level: LevelRecorded, Reason: ReasonUndeclared, Choices: []Choice{stale}, Declared: pkg.From.Declared()}
-	}
-
 	// Explicit levels, most specific first; lower levels are overridden. Only
 	// the command line or a profile may switch an installed package (IM-26):
 	// a requires segment never does, so for an installed package the walk
-	// stops at the recorded level.
+	// stops at the recorded level. The same two levels are the recovery for a
+	// recorded origin the package no longer declares: the replacement is a
+	// switch that carries the retired origin for removal and confirmation.
 	for i, level := range explicitLevels {
 		if level == LevelRequires && recorded != "" {
 			break
@@ -68,6 +65,7 @@ func decide(pkg manifest.Package, recorded string, choices []Choice, preferences
 		}
 		d := decision{Chosen: byLevel[level][0]}
 		d.Origin = d.Chosen.Origin
+		d.Recorded = recorded
 		d.Switch = recorded != "" && d.Origin != recorded
 		for _, lower := range explicitLevels[i+1:] {
 			d.Overridden = append(d.Overridden, byLevel[lower]...)
@@ -75,11 +73,16 @@ func decide(pkg manifest.Package, recorded string, choices []Choice, preferences
 		return d, nil
 	}
 
+	if recorded != "" && !pkg.From.Has(recorded) {
+		stale := Choice{Package: pkg.Name, Origin: recorded, Level: LevelRecorded, Owner: "installation record"}
+		return decision{}, &SelectionError{Package: pkg.Name, Level: LevelRecorded, Reason: ReasonUndeclared, Choices: []Choice{stale}, Declared: pkg.From.Declared()}
+	}
+
 	// Recorded level: the installed origin is kept; a differing segment is
 	// named without being acted on, and preferences are not consulted.
 	if recorded != "" {
 		d := decision{Chosen: Choice{Package: pkg.Name, Origin: recorded, Level: LevelRecorded, Owner: "installation record"}}
-		d.Origin = recorded
+		d.Origin, d.Recorded = recorded, recorded
 		for _, c := range byLevel[LevelRequires] {
 			if c.Origin != recorded {
 				d.Overridden = append(d.Overridden, c)

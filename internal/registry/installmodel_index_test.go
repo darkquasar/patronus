@@ -90,8 +90,8 @@ func TestIndexV3CarriesInstallModelFamilies(t *testing.T) {
 	if len(cat.Profiles) != 1 || cat.Profiles[0].Manifest != prof {
 		t.Fatalf("ToCatalog lost the profile: %+v", cat.Profiles)
 	}
-	if len(cat.Packages) != 1 || cat.Packages[0].Manifest.Name != "fixture-cli" || len(cat.Plugins) != 1 || len(cat.Recipes) != 0 {
-		t.Fatalf("ToCatalog packages/plugins: %+v", cat.Catalog)
+	if len(cat.Packages) != 1 || cat.Packages[0].Manifest.Name != "fixture-cli" || len(cat.Plugins) != 1 || len(cat.Legacy.Recipes) != 0 {
+		t.Fatalf("ToCatalog packages/plugins: %+v", cat.Legacy)
 	}
 	var generic map[string]any
 	if err := json.Unmarshal(data, &generic); err != nil {

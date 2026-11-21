@@ -283,3 +283,31 @@ func TestSelectRecordedOriginMustStillBeDeclared(t *testing.T) {
 		t.Fatalf("stale recorded origin accepted or misreported: %v", err)
 	}
 }
+
+// TestSelectExplicitChoiceMaySwitchAwayFromRetiredOrigin (F12, IM-26): when
+// the recorded origin is no longer declared, an explicit command-line or
+// profile choice of a declared origin is the recovery: the selection names
+// the replacement as a switch and carries the retired origin for removal and
+// confirmation. A requires segment alone cannot switch, so the stale-record
+// error stays without an explicit replacement.
+func TestSelectExplicitChoiceMaySwitchAwayFromRetiredOrigin(t *testing.T) {
+	present := selectPresent("npm", "brew", "mise")
+	for _, c := range []Choice{selectChoice(LevelCLI, "--origin fixture-cli=npm", manifest.OriginNpm), selectChoice(LevelProfile, "profile fixture-core", manifest.OriginNpm)} {
+		sel, err := Select(selectPackage(), manifest.OriginUv, []Choice{c}, nil, present)
+		if err != nil {
+			t.Fatalf("%s: explicit replacement of a retired origin rejected: %v", c.Level, err)
+		}
+		if sel.Origin != manifest.OriginNpm || !sel.Switch || sel.Recorded != manifest.OriginUv {
+			t.Fatalf("%s: selection = %+v", c.Level, sel)
+		}
+	}
+	seg := selectChoice(LevelRequires, "artifact fixture-hook", manifest.OriginNpm)
+	_, err := Select(selectPackage(), manifest.OriginUv, []Choice{seg}, nil, present)
+	var se *SelectionError
+	if !errors.As(err, &se) || se.Reason != ReasonUndeclared || se.Level != LevelRecorded {
+		t.Fatalf("segment alone switched away from a retired origin: %v", err)
+	}
+	if sel, err := Select(selectPackage(), manifest.OriginBrew, nil, nil, present); err != nil || sel.Recorded != manifest.OriginBrew || sel.Switch {
+		t.Fatalf("recorded origin not carried: %+v %v", sel, err)
+	}
+}

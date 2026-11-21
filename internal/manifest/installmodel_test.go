@@ -437,8 +437,15 @@ func TestExpandPlatforms(t *testing.T) {
 	if _, err := ExpandPlatforms([]string{"plan9"}); err == nil {
 		t.Fatal("unsupported platform expanded")
 	}
-	if strings.Join(SupportedPlatforms, ",") != "linux/amd64,linux/arm64,darwin/amd64,darwin/arm64,windows/amd64,windows/arm64" {
-		t.Fatalf("supported platforms = %v", SupportedPlatforms)
+	if strings.Join(PlatformList(), ",") != "linux/amd64,linux/arm64,darwin/amd64,darwin/arm64,windows/amd64,windows/arm64" {
+		t.Fatalf("supported platforms = %v", PlatformList())
+	}
+	// The exported collections are copies: a caller cannot change the
+	// process-wide policy through them (style 1).
+	PlatformList()[0] = "plan9/amd64"
+	OriginList()[0] = "cargo"
+	if PlatformList()[0] != "linux/amd64" || OriginList()[0] != OriginPatronus || !IsFlavourTool("codex") || IsFlavourTool("cargo") || strings.Join(FlavourToolList(), ",") != "claude,codex,opencode,pi" {
+		t.Fatalf("policy collections are not copies: %v %v %v", PlatformList(), OriginList(), FlavourToolList())
 	}
 	ok := mutateYAML(mutateYAML(fixturePackageYAML, "platforms: [linux/amd64, darwin/arm64]", "platforms: [linux, darwin/arm64]"), "      linux/amd64: engram-fixture-linux-amd64.tar.gz\n", "      linux/amd64: engram-fixture-linux-amd64.tar.gz\n      linux/arm64: engram-fixture-linux-arm64.tar.gz\n")
 	if _, err := DecodePackage([]byte(ok)); err != nil {
