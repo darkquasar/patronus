@@ -1,0 +1,14 @@
+apiVersion: patronus/v4
+family: package
+role: tool
+name: fixture-tk
+version: 1.0.0
+description: invented raw script taken from a repository tree at a commit
+from:
+  github:
+    repository: fixture-org/fixture-tk
+    path: bin/tk
+    commit: 0123456789abcdef0123456789abcdef01234567
+platforms: [linux, darwin, windows]
+commands:
+  - name: tk

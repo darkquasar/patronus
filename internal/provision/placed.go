@@ -1,0 +1,308 @@
+package provision
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/darkquasar/patronus/internal/archive"
+	"github.com/darkquasar/patronus/internal/diff"
+	"github.com/darkquasar/patronus/internal/manifest"
+	"github.com/darkquasar/patronus/internal/packagebundle"
+	"github.com/darkquasar/patronus/internal/pins"
+)
+
+// Placed is the Obtainer for the github and patronus origins (IM-11, IM-15,
+// IM-17, IM-18): select the pin for the host platform, fetch over hardened
+// HTTPS, verify the digest, verify the declared attestation, then decode within
+// bounds. Any failure before decode yields zero files and a typed error naming
+// the pin. It ignores ManagerConsent and writes no destination.
+type Placed struct {
+	Fetch  Fetcher            // nil: DefaultPlacedFetcher()
+	Attest AttestationChecker // nil: AttestationVerifier over the embedded trust material
+	Limits archive.Limits     // zero: PlacedLimits
+}
+
+var _ Obtainer = (*Placed)(nil)
+
+// PlacedLimits are the acquisition and decode ceilings for placed payloads:
+// the directory-package ceilings with the 32 MiB executable member allowance
+// the FETCH path already grants.
+var PlacedLimits = archive.Limits{
+	CompressedBytes: packagebundle.DefaultLimits.CompressedBytes,
+	DecodedBytes:    packagebundle.DefaultLimits.DecodedBytes,
+	ExpandedBytes:   packagebundle.DefaultLimits.ExpandedBytes,
+	FileBytes:       32 << 20,
+	Entries:         packagebundle.DefaultLimits.Entries,
+}
+
+// PlacedBundleLimit bounds an attestation bundle download.
+const PlacedBundleLimit int64 = 8 << 20
+
+// Placed failure stages, in order of occurrence. Every stage before
+// StageDecode fails before any payload decode; StageDecode fails before any
+// file is returned.
+const (
+	StageOrigin      = "origin"      // the selection is not a declared placed origin
+	StagePlatform    = "platform"    // host outside the declared platforms: a blocked intent
+	StagePins        = "pins"        // no generated pins, or none for the host platform
+	StageIntegrity   = "integrity"   // the pin set's integrity mark is missing or does not match
+	StageFetch       = "fetch"       // the hardened download failed (scheme, redirect, status, bound, cancellation)
+	StageDigest      = "digest"      // the bytes are not the pinned bytes
+	StageAttestation = "attestation" // a declared attestation is missing, altered, stale-trusted or signed by another identity
+	StageDecode      = "decode"      // bounded decode or inventory rules rejected the payload
+)
+
+// PlacedError is a placed acquisition failure. Pin names the pin involved
+// (platform, or locator for a single pin) once one is selected; Block carries
+// the plan block for a platform failure so the planner shows it instead of
+// fetching. It unwraps the underlying error (IntegrityError,
+// DigestMismatchError, AttestationError, TrustMaterialError, context errors).
+type PlacedError struct {
+	Package string
+	Origin  string
+	Pin     string
+	Stage   string
+	Block   *diff.Block
+	Err     error
+}
+
+func (e *PlacedError) Error() string {
+	where := fmt.Sprintf("package %s (%s)", e.Package, e.Origin)
+	if e.Pin != "" {
+		where += " pin " + e.Pin
+	}
+	return fmt.Sprintf("%s: %s: %v", where, e.Stage, e.Err)
+}
+
+// Unwrap exposes the underlying failure.
+func (e *PlacedError) Unwrap() error { return e.Err }
+
+// DigestMismatchError names the expected and observed digests of a pinned
+// download (IM-17).
+type DigestMismatchError struct {
+	Pin      string
+	Location string
+	Expected string
+	Observed string
+}
+
+func (e *DigestMismatchError) Error() string {
+	return fmt.Sprintf("download %s does not match pin %s: expected %s, observed %s; nothing was decoded or placed", e.Location, e.Pin, e.Expected, e.Observed)
+}
+
+// PlatformBlock reports why a host cannot install the package: nil when the
+// host os/arch is one Patronus supports and the package declares it, else a
+// platform block naming the declared platforms (IM-11). It is pure, so the
+// planner can show the block without any acquisition.
+func PlatformBlock(pkg *manifest.Package, goos, goarch string) *diff.Block {
+	platform := goos + "/" + goarch
+	if _, _, err := manifest.ParsePlatform(platform); err != nil || goarch == "" {
+		return &diff.Block{Reason: diff.BlockPlatform, Detail: fmt.Sprintf("package %s: host platform %s is not one Patronus supports (%s)", pkg.Name, platform, strings.Join(manifest.SupportedPlatforms, ", ")), Tried: append([]string(nil), pkg.Platforms...)}
+	}
+	for _, declared := range pkg.Platforms {
+		if manifest.PlatformCovers(declared, platform) {
+			return nil
+		}
+	}
+	return &diff.Block{Reason: diff.BlockPlatform, Detail: fmt.Sprintf("package %s declares platforms %s; host %s is not among them, so nothing is placed", pkg.Name, strings.Join(pkg.Platforms, ", "), platform), Tried: append([]string(nil), pkg.Platforms...)}
+}
+
+// Obtain acquires the verified payload for the selected placed origin.
+func (p *Placed) Obtain(ctx context.Context, req ObtainRequest) (Acquired, error) {
+	pkg := req.Package
+	origin := req.Selection.Origin
+	fail := func(pin, stage string, err error) (Acquired, error) {
+		return Acquired{}, &PlacedError{Package: pkg.Name, Origin: origin, Pin: pin, Stage: stage, Err: err}
+	}
+	if !manifest.PlacedOrigin(origin) || !pkg.From.Has(origin) {
+		return fail("", StageOrigin, fmt.Errorf("origin %q is not a declared placed origin (declared: %s)", origin, strings.Join(pkg.From.Declared(), ", ")))
+	}
+	if block := PlatformBlock(&pkg, req.GOOS, req.GOARCH); block != nil {
+		return Acquired{}, &PlacedError{Package: pkg.Name, Origin: origin, Stage: StagePlatform, Block: block, Err: errors.New(block.Detail)}
+	}
+	platform := req.GOOS + "/" + req.GOARCH
+	var set *pins.PinSet
+	var reference string
+	switch origin {
+	case manifest.OriginGithub:
+		set = pkg.From.Github.Pins
+		reference = pkg.From.Github.Repository + "@" + pkg.From.Github.Release
+		if pkg.From.Github.Path != "" {
+			reference = pkg.From.Github.Repository + "@" + pkg.From.Github.Commit
+		}
+	case manifest.OriginPatronus:
+		set = pkg.From.Patronus.Pins
+		reference = pkg.From.Patronus.Reference
+	}
+	if set == nil {
+		return fail("", StagePins, fmt.Errorf("no generated pins for origin %s; run `patronus package pin %s --deploy`", origin, pkg.Name))
+	}
+	if err := set.Validate(); err != nil {
+		return fail("", StagePins, err)
+	}
+	if err := pins.ValidateIntegrity(*set); err != nil {
+		var ie *pins.IntegrityError
+		pin := ""
+		if errors.As(err, &ie) && len(ie.Pins) == 1 {
+			pin = ie.Pins[0]
+		}
+		return fail(pin, StageIntegrity, err)
+	}
+	pin, err := pins.ForPlatform(*set, platform)
+	if err != nil {
+		return fail("", StagePins, err)
+	}
+	name := pin.Name()
+	limits := p.Limits
+	if limits == (archive.Limits{}) {
+		limits = PlacedLimits
+	}
+	fetcher := p.Fetch
+	if fetcher == nil {
+		fetcher = DefaultPlacedFetcher()
+	}
+	mode := manifest.PlacementBinary
+	if pkg.Placement != nil && pkg.Placement.Mode != "" {
+		mode = pkg.Placement.Mode
+	}
+	raw := mode == manifest.PlacementBinary && pin.Member == ""
+	limit := limits.CompressedBytes
+	if raw {
+		limit = limits.FileBytes
+	}
+	data, err := fetcher.Fetch(ctx, pin.URL, limit)
+	if err != nil {
+		return fail(name, StageFetch, err)
+	}
+	if observed := pins.Sum(data); observed != pin.SHA256 {
+		return fail(name, StageDigest, &DigestMismatchError{Pin: name, Location: pin.URL, Expected: pin.SHA256, Observed: observed})
+	}
+	if set.Attestations != nil && set.Attestations.Declared {
+		if pin.Attestation == nil {
+			return fail(name, StageAttestation, errors.New("attestations are declared but the pin carries no bundle locator; regenerate the pins"))
+		}
+		bundleBytes, err := fetcher.Fetch(ctx, pin.Attestation.BundleURL, PlacedBundleLimit)
+		if err != nil {
+			return fail(name, StageAttestation, fmt.Errorf("declared attestation bundle unavailable: %w", err))
+		}
+		checker := p.Attest
+		if checker == nil {
+			trust, err := EmbeddedTrustMaterial()
+			if err != nil {
+				return fail(name, StageAttestation, err)
+			}
+			checker = &AttestationVerifier{Trust: trust}
+		}
+		if _, err := checker.Verify(bundleBytes, pin.SHA256, *pin.Attestation); err != nil {
+			return fail(name, StageAttestation, err)
+		}
+	}
+	var files []File
+	switch mode {
+	case manifest.PlacementBinary:
+		files, err = p.decodeBinary(&pkg, pin, data, raw, req.GOOS, limits)
+	case manifest.PlacementTree:
+		files, err = p.decodeTree(&pkg, origin, pin, data, req.GOOS, req.GOARCH, limits)
+	default:
+		err = fmt.Errorf("unknown placement mode %q", mode)
+	}
+	if err != nil {
+		return fail(name, StageDecode, err)
+	}
+	acq := Acquired{Files: files, Observation: Observation{Origin: origin, Reference: reference}}
+	if err := acq.Validate(); err != nil {
+		return fail(name, StageDecode, err)
+	}
+	return acq, nil
+}
+
+// decodeBinary yields the one executable under the declared export name, with
+// the Windows suffix where the host needs it.
+func (p *Placed) decodeBinary(pkg *manifest.Package, pin pins.Pin, data []byte, raw bool, goos string, limits archive.Limits) ([]File, error) {
+	if len(pkg.Commands) != 1 {
+		return nil, fmt.Errorf("binary placement exports exactly one command, got %d", len(pkg.Commands))
+	}
+	var content []byte
+	if raw {
+		if int64(len(data)) > limits.FileBytes {
+			return nil, fmt.Errorf("file exceeds the %d byte ceiling", limits.FileBytes)
+		}
+		content = data
+	} else {
+		format := archive.DetectFormat(pin.URL)
+		if format == "" {
+			return nil, fmt.Errorf("pin %s names member %q but %s is not a tar.gz, tgz or zip archive", pin.Name(), pin.Member, pin.URL)
+		}
+		var err error
+		content, err = archive.ExtractFileBounded(bytes.NewReader(data), format, pin.Member, limits)
+		if err != nil {
+			return nil, err
+		}
+	}
+	name := pkg.Commands[0].Name
+	if goos == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
+		name += ".exe"
+	}
+	return []File{{Path: name, SHA256: pins.Sum(content), Executable: true, Data: content}}, nil
+}
+
+// decodeTree yields the complete inventory with executable intent: the
+// first-party kit format for the patronus origin, an ordinary tar.gz or zip
+// tree for github, both under the shared portable path rules.
+func (p *Placed) decodeTree(pkg *manifest.Package, origin string, pin pins.Pin, data []byte, goos, goarch string, limits archive.Limits) ([]File, error) {
+	if pin.Member != "" {
+		return nil, fmt.Errorf("tree placement takes the whole archive; pin %s names member %q", pin.Name(), pin.Member)
+	}
+	var files []File
+	switch origin {
+	case manifest.OriginPatronus:
+		kitLimits := packagebundle.DefaultLimits
+		b, err := packagebundle.DecodeVerified(bytes.NewReader(data), kitLimits)
+		if err != nil {
+			return nil, fmt.Errorf("first-party package: %w", err)
+		}
+		id := b.Metadata.Identity
+		if id.Name != pkg.From.Patronus.Reference || id.OS != goos || id.Arch != goarch {
+			return nil, fmt.Errorf("first-party package identity %s %s/%s is not reference %s on %s/%s", id.Name, id.OS, id.Arch, pkg.From.Patronus.Reference, goos, goarch)
+		}
+		for _, f := range b.Files {
+			if f.Path == "package.json" {
+				continue // the kit's own inventory; recorded state carries the inventory now
+			}
+			files = append(files, File{Path: f.Path, SHA256: pins.Sum(f.Data), Executable: f.Mode&0o111 != 0, Data: f.Data})
+		}
+	default:
+		format := archive.DetectFormat(pin.URL)
+		if format == "" {
+			return nil, fmt.Errorf("tree payload %s is not a tar.gz, tgz or zip archive", pin.URL)
+		}
+		members, err := archive.ExtractAllBounded(bytes.NewReader(data), format, limits)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range members {
+			files = append(files, File{Path: m.Path, SHA256: pins.Sum(m.Data), Executable: m.Executable, Data: m.Data})
+		}
+	}
+	if len(files) == 0 {
+		return nil, errors.New("tree payload carries no regular files")
+	}
+	paths := make([]string, 0, len(files))
+	present := make(map[string]bool, len(files))
+	for _, f := range files {
+		paths = append(paths, f.Path)
+		present[f.Path] = true
+	}
+	if err := manifest.ValidateInventory(paths, nil); err != nil {
+		return nil, fmt.Errorf("tree inventory: %w", err)
+	}
+	for _, c := range pkg.Commands {
+		if !present[c.Path] {
+			return nil, fmt.Errorf("tree payload lacks the export %q at %q", c.Name, c.Path)
+		}
+	}
+	return files, nil
+}

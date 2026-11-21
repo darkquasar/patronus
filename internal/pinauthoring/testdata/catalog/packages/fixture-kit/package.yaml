@@ -1,0 +1,11 @@
+schemaVersion: 1
+name: fixture-kit
+version: 2.3.0
+platforms:
+  - os: darwin
+    arch: arm64
+payload:
+  - path: bin/fixture-kit
+    executable: true
+  - path: README.md
+    executable: false

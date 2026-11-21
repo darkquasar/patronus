@@ -20,6 +20,19 @@ const metadataLimit = 1 << 20
 // Decode verifies one bounded gzip/USTAR archive and its exact metadata inventory.
 // The caller must separately verify the outer archive digest.
 func Decode(r io.Reader, expected Identity, limits Limits) (*Bundle, error) {
+	return decode(r, &expected, limits)
+}
+
+// DecodeVerified decodes a first-party package without an expected identity:
+// the inventory in package.json must still describe the payload exactly and
+// name a well-formed identity, which the caller compares with its own record
+// (the pinned reference and the host platform). The outer archive digest is
+// verified by the caller before decoding, as for Decode.
+func DecodeVerified(r io.Reader, limits Limits) (*Bundle, error) {
+	return decode(r, nil, limits)
+}
+
+func decode(r io.Reader, expected *Identity, limits Limits) (*Bundle, error) {
 	if err := validateLimits(limits); err != nil {
 		return nil, err
 	}
@@ -215,7 +228,7 @@ func octal(b []byte) (int64, error) {
 	}
 	return strconv.ParseInt(s, 8, 64)
 }
-func verifyMetadata(b *Bundle, expected Identity, l Limits) error {
+func verifyMetadata(b *Bundle, expected *Identity, l Limits) error {
 	files := make(map[string]File, len(b.Files))
 	var metadata []byte
 	for _, f := range b.Files {
@@ -240,7 +253,7 @@ func verifyMetadata(b *Bundle, expected Identity, l Limits) error {
 	if m.SchemaVersion != 1 {
 		return fmt.Errorf("unsupported package schema %d", m.SchemaVersion)
 	}
-	if !validIdentity(m.Identity) || m.Identity != expected {
+	if !validIdentity(m.Identity) || (expected != nil && m.Identity != *expected) {
 		return errors.New("invalid or unexpected package identity")
 	}
 	if !validDigest(m.SourceSHA256) {

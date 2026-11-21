@@ -1,0 +1,19 @@
+apiVersion: patronus/v4
+family: package
+role: tool
+name: fixture-attested
+version: 1.0.0
+description: invented binary whose publisher ships attestations
+from:
+  github:
+    repository: fixture-org/fixture-attested
+    release: v2.0.0
+    asset: fixture-attested.tar.gz
+    member: fixture-attested
+    attestations:
+      declared: true
+      repository: fixture-org/fixture-attested
+      workflow: .github/workflows/release.yml
+platforms: [linux/amd64, darwin/arm64]
+commands:
+  - name: fixture-attested

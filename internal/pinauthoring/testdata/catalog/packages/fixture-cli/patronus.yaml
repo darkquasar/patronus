@@ -1,0 +1,21 @@
+# Invented fixture: a release binary on three platforms (ADR-0002).
+apiVersion: patronus/v4
+family: package
+role: tool
+name: fixture-cli
+version: 1.0.0
+description: invented binary package for pin authoring tests
+from:
+  github:
+    repository: fixture-org/fixture-cli
+    release: v1.0.0
+    assets:
+      linux/amd64: fixture-cli-linux-amd64.tar.gz
+      darwin/arm64: fixture-cli-darwin-arm64.tar.gz
+      windows/amd64: fixture-cli-windows-amd64.zip
+    member: fixture-cli
+    members:
+      windows/amd64: fixture-cli.exe
+platforms: [linux/amd64, darwin/arm64, windows/amd64]
+commands:
+  - name: fixture-cli

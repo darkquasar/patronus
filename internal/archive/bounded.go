@@ -36,10 +36,51 @@ func ReadBounded(r io.Reader, limit int64) ([]byte, error) {
 	return b, nil
 }
 
+// Member is one regular file of a bounded whole-archive extraction: its
+// cleaned slash path, its bytes and whether the archive marks it executable
+// (any execute bit). Directories, links and special members never appear.
+type Member struct {
+	Path       string
+	Data       []byte
+	Executable bool
+}
+
 // ExtractFileBounded retains exact-path then unique-basename selection, but
 // rejects ambiguous, unsafe, duplicate and nonregular members. It validates the
 // whole archive, not just the selected member. No member is ever executed.
 func ExtractFileBounded(r io.Reader, format, member string, limits Limits) ([]byte, error) {
+	members, err := ExtractAllBounded(r, format, limits)
+	if err != nil {
+		return nil, err
+	}
+	files := make(map[string][]byte, len(members))
+	for _, m := range members {
+		files[m.Path] = m.Data
+	}
+	if data, ok := files[member]; ok {
+		return data, nil
+	}
+	var found []byte
+	matches := 0
+	for name, data := range files {
+		if path.Base(name) == path.Base(member) {
+			found = data
+			matches++
+		}
+	}
+	if matches != 1 {
+		return nil, fmt.Errorf("archive: member %q missing or ambiguous (%d matches)", member, matches)
+	}
+	return found, nil
+}
+
+// ExtractAllBounded decodes every regular member of a tar.gz or zip archive
+// under the same ceilings and protections as ExtractFileBounded (bounded
+// compressed, decoded and expanded bytes, entry count, hidden tar metadata,
+// zip directory bounds, unsafe and duplicate paths, nonregular members) and
+// returns them in archive order with their executable intent. Tree placement
+// (IM-27, IM-29) decodes whole GitHub trees through it.
+func ExtractAllBounded(r io.Reader, format string, limits Limits) ([]Member, error) {
 	if limits.Entries <= 0 || limits.FileBytes <= 0 || limits.ExpandedBytes <= 0 || limits.DecodedBytes <= 0 {
 		return nil, fmt.Errorf("archive: invalid limits")
 	}
@@ -47,10 +88,10 @@ func ExtractFileBounded(r io.Reader, format, member string, limits Limits) ([]by
 	if err != nil {
 		return nil, err
 	}
-	files := map[string][]byte{}
+	var members []Member
 	seen := map[string]bool{}
 	var expanded int64
-	add := func(name string, dir bool, size int64, r io.Reader) error {
+	add := func(name string, dir bool, size int64, executable bool, r io.Reader) error {
 		name = strings.TrimSuffix(name, "/")
 		if name == "" || path.IsAbs(name) || path.Clean(name) != name || strings.ContainsAny(name, "\\:\x00") || name == ".." || strings.HasPrefix(name, "../") {
 			return fmt.Errorf("archive: unsafe member %q", name)
@@ -76,7 +117,7 @@ func ExtractFileBounded(r io.Reader, format, member string, limits Limits) ([]by
 		if int64(len(data)) != size {
 			return fmt.Errorf("archive: truncated member %s", name)
 		}
-		files[name] = data
+		members = append(members, Member{Path: name, Data: data, Executable: executable})
 		return nil
 	}
 	switch format {
@@ -120,7 +161,7 @@ func ExtractFileBounded(r io.Reader, format, member string, limits Limits) ([]by
 					return nil, fmt.Errorf("archive: sparse member unsupported")
 				}
 			}
-			if err := add(h.Name, h.Typeflag == tar.TypeDir, h.Size, tr); err != nil {
+			if err := add(h.Name, h.Typeflag == tar.TypeDir, h.Size, h.Mode&0o111 != 0, tr); err != nil {
 				return nil, err
 			}
 		}
@@ -159,7 +200,7 @@ func ExtractFileBounded(r io.Reader, format, member string, limits Limits) ([]by
 			if err != nil {
 				return nil, err
 			}
-			err = add(f.Name, f.FileInfo().IsDir(), int64(f.UncompressedSize64), rc)
+			err = add(f.Name, f.FileInfo().IsDir(), int64(f.UncompressedSize64), f.Mode()&0o111 != 0, rc)
 			closeErr := rc.Close()
 			if err != nil {
 				return nil, err
@@ -171,21 +212,7 @@ func ExtractFileBounded(r io.Reader, format, member string, limits Limits) ([]by
 	default:
 		return nil, fmt.Errorf("archive: unsupported format %q", format)
 	}
-	if data, ok := files[member]; ok {
-		return data, nil
-	}
-	var found []byte
-	matches := 0
-	for name, data := range files {
-		if path.Base(name) == path.Base(member) {
-			found = data
-			matches++
-		}
-	}
-	if matches != 1 {
-		return nil, fmt.Errorf("archive: member %q missing or ambiguous (%d matches)", member, matches)
-	}
-	return found, nil
+	return members, nil
 }
 
 func boundedTarHeaders(raw []byte, l Limits) error {

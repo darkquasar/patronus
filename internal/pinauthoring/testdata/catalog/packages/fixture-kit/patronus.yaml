@@ -1,0 +1,16 @@
+apiVersion: patronus/v4
+family: package
+role: sandbox
+name: fixture-kit
+version: 1.0.0
+description: invented first-party kit pinned from the build output
+from:
+  patronus:
+    reference: fixture-kit
+platforms: [darwin/arm64]
+placement:
+  mode: tree
+  destination: ~/.patronus/kits/fixture-kit
+commands:
+  - name: fixture-kit
+    path: bin/fixture-kit
