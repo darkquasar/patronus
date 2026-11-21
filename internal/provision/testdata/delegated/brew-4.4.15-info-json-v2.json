@@ -1,0 +1,28 @@
+{
+  "formulae": [
+    {
+      "name": "fixture-graph",
+      "full_name": "fixture-org/tools/fixture-graph",
+      "tap": "fixture-org/tools",
+      "aliases": [],
+      "versions": {"stable": "2.3.4", "head": null, "bottle": true},
+      "installed": [
+        {
+          "version": "2.3.4",
+          "used_options": [],
+          "built_as_bottle": true,
+          "poured_from_bottle": true,
+          "time": 1763700000,
+          "runtime_dependencies": [],
+          "installed_as_dependency": false,
+          "installed_on_request": true
+        }
+      ],
+      "linked_keg": "2.3.4",
+      "pinned": false,
+      "outdated": false,
+      "keg_only": false
+    }
+  ],
+  "casks": []
+}

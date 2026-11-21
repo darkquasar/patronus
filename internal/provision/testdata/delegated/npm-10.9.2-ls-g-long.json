@@ -1,0 +1,20 @@
+{
+  "version": "",
+  "name": "lib",
+  "dependencies": {
+    "@fixture/graph": {
+      "version": "2.3.4",
+      "resolved": "https://registry.invalid/@fixture/graph/-/graph-2.3.4.tgz",
+      "overridden": false,
+      "name": "@fixture/graph",
+      "description": "invented fixture package (ADR-0002)",
+      "bin": {
+        "fixture-graph": "bin/cli.js",
+        "fixture-graph-mcp": "bin/mcp.js"
+      },
+      "path": "/home/fixture/.local/share/npm-global/lib/node_modules/@fixture/graph",
+      "_id": "@fixture/graph@2.3.4",
+      "extraneous": false
+    }
+  }
+}

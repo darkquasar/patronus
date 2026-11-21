@@ -1,0 +1,5 @@
+fixture-graph v2.3.4 (/home/fixture/.local/share/uv/tools/fixture-graph)
+- fixture-graph (/home/fixture/.local/bin/fixture-graph)
+- fixture-graph-mcp (/home/fixture/.local/bin/fixture-graph-mcp)
+other-fixture v0.1.0 (/home/fixture/.local/share/uv/tools/other-fixture)
+- other-fixture (/home/fixture/.local/bin/other-fixture)
