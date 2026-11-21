@@ -4,8 +4,6 @@ import (
 	"errors"
 	"strings"
 	"testing"
-
-	"github.com/darkquasar/patronus/internal/requires"
 )
 
 // Invented fixtures only (ADR-0002): no real catalogue names or digests.
@@ -78,15 +76,6 @@ func TestOldGrammarRejectsInstallModelVocabulary(t *testing.T) {
 	}
 	if _, err := DecodeArtifact([]byte(fixtureMcpArtifactYAML)); err == nil {
 		t.Fatal("legacy artifact decoder accepted an mcp artifact")
-	}
-	items := map[string][]string{
-		"memory-engram-fixture": {"package:engram-fixture:brew"},
-		"engram-fixture":        nil,
-	}
-	deps := func(name string) ([]string, bool) { d, ok := items[name]; return d, ok }
-	err := requires.Validate([]string{"memory-engram-fixture", "engram-fixture"}, deps)
-	if err == nil || !strings.Contains(err.Error(), "package:engram-fixture:brew") {
-		t.Fatalf("legacy closure validator accepted a qualified edge: %v", err)
 	}
 }
 

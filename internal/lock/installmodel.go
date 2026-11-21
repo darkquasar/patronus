@@ -46,7 +46,10 @@ type EntryV5 struct {
 // PinStatusUnresolved marks a migrated placed entry lacking pin evidence.
 const PinStatusUnresolved = "unresolved"
 
-var lockTargets = map[string]bool{"pi": true, "claude": true, "codex": true, "opencode": true, "all": true}
+// knownLockTarget reuses the legacy target rule so the enum stays in one place.
+func knownLockTarget(target string) bool {
+	return validateTarget(&Lock{Version: TargetVersion, Target: target}) == nil
+}
 
 // Marshal renders the lock as indented, deterministic JSON with a trailing
 // newline, matching Save.
@@ -79,7 +82,7 @@ func (l *LockV5) Validate() error {
 	case l.Version > InstallModelVersion:
 		return fmt.Errorf("unsupported lock schema v%d; upgrade patronus", l.Version)
 	}
-	if l.Target != "" && !lockTargets[l.Target] {
+	if l.Target != "" && !knownLockTarget(l.Target) {
 		return fmt.Errorf("lock schema v5 target must be a known harness or all when present, got %q", l.Target)
 	}
 	seen := make(map[string]bool, len(l.Entries))

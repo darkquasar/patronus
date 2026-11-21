@@ -29,7 +29,7 @@ const harnessLiteralFixture = "testdata/harness-literal-allowlist.yaml"
 
 // harnessLiteralFixtureSHA256 pins the reviewed fixture bytes: a class change
 // is a review event, not a silent edit.
-const harnessLiteralFixtureSHA256 = "1011da0aa251add1eef6f64895e1655944c76ef4a95728bdfd1ed788777afe7f"
+const harnessLiteralFixtureSHA256 = "e56090762b7dd8227785558b319e73e9bd5a3d646f130db5f70743daa08a7842"
 
 type literalSite struct {
 	File    string `yaml:"file"`
