@@ -1,0 +1,17 @@
+apiVersion: patronus/v2
+family: artifact
+type: mcp
+role: tools
+name: fixture-cli-mcp
+version: 1.0.0
+description: invented MCP wiring for the fixture CLI's second executable
+targets: [claude, codex]
+requires: [package:fixture-cli:brew]
+needs: [git]
+suggests: [fixture-viewer]
+mcp:
+  transport: stdio
+  command: "{package:fixture-cli:command:fixture-cli-mcp}"
+  args:
+    - --stdio
+    - {claude: claude-code, codex: codex}

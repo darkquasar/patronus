@@ -1,0 +1,18 @@
+apiVersion: patronus/v2
+family: artifact
+type: hook
+role: guardrail
+name: fixture-guard
+version: 1.0.0
+description: invented pre-tool guard that runs the fixture scanner through its recorded command path
+entry: ""
+targets: [claude, codex]
+defaults:
+  scope: project
+requires: [package:fixture-scan]
+needs: [git]
+hook:
+  event: PreToolUse
+  matcher: Bash
+  intent: gate
+  command: '"{package:fixture-scan:command}" protect --staged'

@@ -1,0 +1,67 @@
+apiVersion: patronus/v4
+family: package
+role: guardrail
+name: fixture-scan
+version: 1.2.0
+description: invented placed scanner binary
+from:
+  github:
+    repository: fixture-org/fixture-scan
+    release: v1.2.0
+    assets:
+      linux/amd64: fixture-scan-linux-amd64.tar.gz
+      linux/arm64: fixture-scan-linux-arm64.tar.gz
+      darwin/amd64: fixture-scan-darwin-amd64.tar.gz
+      darwin/arm64: fixture-scan-darwin-arm64.tar.gz
+    member: fixture-scan
+    pins:
+      encoding: 1
+      origin: github
+      identity: fixture-org/fixture-scan
+      platforms:
+        - linux/amd64
+        - linux/arm64
+        - darwin/amd64
+        - darwin/arm64
+      pins:
+        - platform: linux/amd64
+          url: https://fixture.invalid/fixture-org/fixture-scan/releases/download/v1.2.0/fixture-scan-linux-amd64.tar.gz
+          member: fixture-scan
+          sha256: sha256:dd567abc58e793dabeeb708d6c85eb4a70a82133e472c481335687af4e24e89c
+          provenance:
+            method: checksums
+            ref: v1.2.0
+            retrieved: "2026-11-21"
+          integrity: sha256:b23dd549adcf74406ca4c60e3e1fca101915d1318e363c5863de760811fc83cd
+        - platform: linux/arm64
+          url: https://fixture.invalid/fixture-org/fixture-scan/releases/download/v1.2.0/fixture-scan-linux-arm64.tar.gz
+          member: fixture-scan
+          sha256: sha256:c81e652244af85ef15d17c5bdbf487634ba818dba6961474c0fd398d8f1de10b
+          provenance:
+            method: checksums
+            ref: v1.2.0
+            retrieved: "2026-11-21"
+          integrity: sha256:8a46229b6befc1261a6a7b443222c267ef0b7010b3f33f2bacf6a52562845a9a
+        - platform: darwin/amd64
+          url: https://fixture.invalid/fixture-org/fixture-scan/releases/download/v1.2.0/fixture-scan-darwin-amd64.tar.gz
+          member: fixture-scan
+          sha256: sha256:e20ca4b8ed09c0201f5c9e2895ab659ebeb65603da6c4cc1bd2a9dc4efef523a
+          provenance:
+            method: checksums
+            ref: v1.2.0
+            retrieved: "2026-11-21"
+          integrity: sha256:2dc2e75f979b5ae08a4a3a0d7c3eab7713dad0afca991ffde652ae2a4a5e5ee1
+        - platform: darwin/arm64
+          url: https://fixture.invalid/fixture-org/fixture-scan/releases/download/v1.2.0/fixture-scan-darwin-arm64.tar.gz
+          member: fixture-scan
+          sha256: sha256:6dd7d50e968876ba1ee0320135eff5058294c2a2548d0679ecdc2e4cd62b8076
+          provenance:
+            method: checksums
+            ref: v1.2.0
+            retrieved: "2026-11-21"
+          integrity: sha256:d9a4dce027b4e4daa37d661aaa8d52cff4dc397eb1b39ff4fe8868f5b0a9c3a3
+      integrity: sha256:f3e3cec56ba2c522ce2c5cc89c94d5dc34400be913e5967e4284992a8ec6cc66
+platforms: [linux, darwin]
+commands:
+  - name: fixture-scan
+suggests: [git]

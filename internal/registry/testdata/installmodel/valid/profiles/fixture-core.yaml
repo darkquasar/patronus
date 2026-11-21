@@ -1,0 +1,10 @@
+apiVersion: patronus/v2
+family: profile
+role: lifecycle
+name: fixture-core
+version: 1.0.0
+summary: invented baseline profile
+targets: [claude, codex]
+layers:
+  capabilities: [fixture-skill]
+  guardrails: [fixture-guard]
