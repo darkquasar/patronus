@@ -1,0 +1,28 @@
+apiVersion: patronus/v4
+family: package
+role: sandbox
+name: fixture-kit
+version: 1.0.0
+description: invented sandbox kit placed as a whole tree
+from:
+  patronus:
+    reference: fixture-kit@1.0.0
+    pins:
+      encoding: 1
+      origin: patronus
+      identity: fixture-kit@1.0.0
+      platforms:
+        - darwin/arm64
+      pins:
+        - url: https://fixture.invalid/catalog/packages/fixture-kit-1.0.0.tar.gz
+          sha256: sha256:55ac61af58f9e9666186bbc25c7487e421278c62ae60c101bb4560ed3746554e
+          provenance:
+            method: catalog
+            retrieved: "2026-11-21"
+          integrity: sha256:e8607870adc5dd12856f5001fe0e0dc035f543db1d0536f0947ef45360e45b3d
+      integrity: sha256:954f2f2cb2a31ca12cb73e98964c8fbb2335394b9bd0e96d49afd7bca4bd26b2
+platforms: [darwin/arm64]
+placement:
+  mode: tree
+  destination: ~/.patronus/kits/fixture-kit
+suggests: [fixture-runtime]

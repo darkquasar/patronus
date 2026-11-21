@@ -1,0 +1,12 @@
+apiVersion: patronus/v2
+family: artifact
+type: skill
+role: capability
+name: fixture-skill
+version: 1.0.0
+description: invented skill that drives the fixture CLI through its MCP wiring
+entry: SKILL.md
+targets: [claude, codex]
+defaults:
+  scope: global
+requires: [artifact:fixture-cli-mcp]

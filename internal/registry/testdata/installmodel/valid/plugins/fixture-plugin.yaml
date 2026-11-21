@@ -1,0 +1,15 @@
+apiVersion: patronus/v2
+family: plugin
+role: lifecycle
+name: fixture-plugin
+description: invented upstream plugin bundle
+version: 1.0.0
+sources:
+  claude-code:
+    kind: marketplace
+    marketplace: fixture-marketplace
+    plugin: fixture-plugin
+    ref: v1.0.0
+targets: [claude]
+defaults:
+  scope: global

@@ -1,0 +1,11 @@
+# Build descriptor for the kit payload: NOT an installable manifest. The
+# install-model loader ignores it (plan "Declarations and names").
+schemaVersion: 1
+name: fixture-kit
+version: 1.0.0
+platforms:
+  - os: darwin
+    arch: arm64
+payload:
+  - path: spec.yaml
+    executable: false

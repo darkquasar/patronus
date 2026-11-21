@@ -1,0 +1,26 @@
+apiVersion: patronus/v4
+family: package
+role: tools
+name: fixture-cli
+version: 2.0.0
+description: invented delegated CLI exporting two executables
+from:
+  npm:
+    reference: "@fixture/cli"
+    version: 2.0.0
+  brew:
+    formula: fixture-cli
+    tap: fixture-org/tap
+  mise:
+    reference: "npm:@fixture/cli"
+    version: 2.0.0
+prefer: [npm, brew, mise]
+platforms: [linux, darwin]
+requires: [package:fixture-scan]
+commands:
+  - name: fixture-cli
+  - name: fixture-cli-mcp
+suggests: [docker]
+usage: "run {package:fixture-cli:command} serve to start the local server"
+uninstall:
+  brew: "brew uninstall fixture-cli"

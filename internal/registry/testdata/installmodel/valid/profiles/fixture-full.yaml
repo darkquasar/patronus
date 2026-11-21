@@ -1,0 +1,13 @@
+apiVersion: patronus/v2
+family: profile
+role: lifecycle
+name: fixture-full
+version: 1.0.0
+summary: invented full profile with per-target origin choices
+extends: fixture-core
+targets: [claude, codex]
+layers:
+  tools:
+    - {name: fixture-cli@codex, origin: brew}
+    - {name: fixture-cli@claude, origin: mise}
+  sandbox: [fixture-kit]
