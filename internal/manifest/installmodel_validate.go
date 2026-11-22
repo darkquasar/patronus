@@ -258,7 +258,8 @@ func sameSet(a, b []string) bool {
 
 // validateAttestationPolicy compares the authored attestation declaration with
 // the marked one so the manifest and its pins never disagree about whether
-// attestations are verified and which publisher identity they bind (IM-18).
+// attestations are declared, which publisher identity they bind and the
+// effective requirement (IM-18; an omitted requirement compares as optional).
 // Discovery metadata stays resolver-owned and is not compared.
 func (p *Package) validateAttestationPolicy(origin string, set *pins.PinSet) error {
 	markedDeclared := set.Attestations != nil && set.Attestations.Declared
@@ -278,6 +279,9 @@ func (p *Package) validateAttestationPolicy(origin string, set *pins.PinSet) err
 	}
 	if authored.Repository != set.Attestations.Repository || authored.Workflow != set.Attestations.Workflow {
 		return fmt.Errorf("from.github.attestations: the manifest binds %s %s but the marked pin set binds %s %s; regenerate the pins after changing the publisher identity", authored.Repository, authored.Workflow, set.Attestations.Repository, set.Attestations.Workflow)
+	}
+	if want, marked := authored.EffectiveRequirement(), set.Attestations.EffectiveRequirement(); want != marked {
+		return fmt.Errorf("from.github.attestations.requirement: the manifest declares %s but the marked pin set records %s; regenerate the pins after changing the requirement", want, marked)
 	}
 	return nil
 }
@@ -449,6 +453,11 @@ func (p *Package) Validate() error {
 		return err
 	}
 	if g := p.From.Github; g != nil {
+		if g.Attestations != nil {
+			if err := g.Attestations.ValidateRequirement(); err != nil {
+				return fmt.Errorf("from.github.attestations.requirement: %w", err)
+			}
+		}
 		if g.Attestations != nil && g.Attestations.Declared && (g.Attestations.Repository == "" || g.Attestations.Workflow == "") {
 			return errors.New("from.github.attestations: a declared attestation names the publisher repository and workflow")
 		}

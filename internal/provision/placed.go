@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/darkquasar/patronus/internal/archive"
@@ -16,12 +17,14 @@ import (
 
 // Placed is the Obtainer for the github and patronus origins (IM-11, IM-15,
 // IM-17, IM-18): select the pin for the host platform, fetch over hardened
-// HTTPS, verify the digest, verify the declared attestation, then decode within
-// bounds. Any failure before decode yields zero files and a typed error naming
-// the pin. It ignores ManagerConsent and writes no destination.
+// HTTPS, verify the digest, have gh verify the declared attestation, then
+// decode within bounds. Any failure before decode yields zero files and a
+// typed error naming the pin. It ignores ManagerConsent and writes no
+// destination; attestation inputs are staged in a temporary directory that
+// is removed after the run.
 type Placed struct {
 	Fetch  Fetcher            // nil: DefaultPlacedFetcher()
-	Attest AttestationChecker // nil: AttestationVerifier over the embedded trust material
+	Attest AttestationChecker // nil: GhAttestationChecker resolving gh on PATH
 	Limits archive.Limits     // zero: PlacedLimits
 }
 
@@ -53,7 +56,7 @@ const (
 	StageIntegrity   = "integrity"   // the pin set's integrity mark is missing or does not match
 	StageFetch       = "fetch"       // the hardened download failed (scheme, redirect, status, bound, cancellation)
 	StageDigest      = "digest"      // the bytes are not the pinned bytes
-	StageAttestation = "attestation" // a declared attestation is missing, altered, stale-trusted or signed by another identity
+	StageAttestation = "attestation" // gh absent for a required attestation, the bundle missing or altered, or gh did not establish verification
 	StageDecode      = "decode"      // bounded decode or inventory rules rejected the payload
 )
 
@@ -61,7 +64,7 @@ const (
 // (platform, or locator for a single pin) once one is selected; Block carries
 // the plan block for a platform failure so the planner shows it instead of
 // fetching. It unwraps the underlying error (IntegrityError,
-// DigestMismatchError, AttestationError, TrustMaterialError, context errors).
+// DigestMismatchError, AttestationError, context errors).
 type PlacedError struct {
 	Package string
 	Origin  string
@@ -182,6 +185,23 @@ func (p *Placed) Obtain(ctx context.Context, req ObtainRequest) (Acquired, error
 	if raw {
 		limit = limits.FileBytes
 	}
+	// Attestation preflight (IM-18, IM-22): a required attestation needs gh,
+	// and the plan blocks the item before this point when gh is absent; if
+	// the obtainer is reached anyway it fails closed here, before any fetch.
+	// An optional attestation without gh continues to digest-only placement.
+	declared := set.Attestations != nil && set.Attestations.Declared
+	checker := p.Attest
+	if checker == nil {
+		checker = &GhAttestationChecker{}
+	}
+	ghPresent := declared && checker.Available()
+	outcome := AttestationNotDeclared
+	if declared && !ghPresent {
+		if set.Attestations.EffectiveRequirement() == pins.RequirementRequired {
+			return fail(name, StageAttestation, &AttestationError{Stage: StageGhAbsent, Err: errors.New("the attestation is required and gh is absent on this host; nothing is fetched or placed (the plan blocks this item as a missing need)")})
+		}
+		outcome = AttestationUnverifiedGhAbsent
+	}
 	data, err := fetcher.Fetch(ctx, pin.URL, limit)
 	if err != nil {
 		return fail(name, StageFetch, err)
@@ -189,7 +209,11 @@ func (p *Placed) Obtain(ctx context.Context, req ObtainRequest) (Acquired, error
 	if observed := pins.Sum(data); observed != pin.SHA256 {
 		return fail(name, StageDigest, &DigestMismatchError{Pin: name, Location: pin.URL, Expected: pin.SHA256, Observed: observed})
 	}
-	if set.Attestations != nil && set.Attestations.Declared {
+	var ghRun *GhRun
+	if ghPresent {
+		// After the digest match and before decode (I-6): fetch the pinned
+		// bundle through the same transport, check it against the pin, stage
+		// both in a run-scoped temporary directory and let gh verify.
 		if pin.Attestation == nil {
 			return fail(name, StageAttestation, errors.New("attestations are declared but the pin carries no bundle locator; regenerate the pins"))
 		}
@@ -197,17 +221,20 @@ func (p *Placed) Obtain(ctx context.Context, req ObtainRequest) (Acquired, error
 		if err != nil {
 			return fail(name, StageAttestation, fmt.Errorf("declared attestation bundle unavailable: %w", err))
 		}
-		checker := p.Attest
-		if checker == nil {
-			trust, err := EmbeddedTrustMaterial()
-			if err != nil {
-				return fail(name, StageAttestation, err)
-			}
-			checker = &AttestationVerifier{Trust: trust}
-		}
-		if _, err := checker.Verify(bundleBytes, pin.SHA256, *pin.Attestation); err != nil {
+		dir, err := os.MkdirTemp("", "patronus-attestation-")
+		if err != nil {
 			return fail(name, StageAttestation, err)
 		}
+		defer os.RemoveAll(dir)
+		in, err := PrepareAttestationInput(dir, data, pin.SHA256, bundleBytes, *pin.Attestation)
+		if err != nil {
+			return fail(name, StageAttestation, err)
+		}
+		res, err := checker.Verify(ctx, in)
+		if err != nil {
+			return fail(name, StageAttestation, err)
+		}
+		outcome, ghRun = AttestationVerifiedByGh, &res.Run
 	}
 	var files []File
 	switch mode {
@@ -221,7 +248,7 @@ func (p *Placed) Obtain(ctx context.Context, req ObtainRequest) (Acquired, error
 	if err != nil {
 		return fail(name, StageDecode, err)
 	}
-	acq := Acquired{Files: files, Observation: Observation{Origin: origin, Reference: reference}}
+	acq := Acquired{Files: files, Observation: Observation{Origin: origin, Reference: reference, Attestation: outcome, GhRun: ghRun}}
 	if err := acq.Validate(); err != nil {
 		return fail(name, StageDecode, err)
 	}

@@ -62,6 +62,10 @@ type Command struct {
 // Executed is the exact argv run (delegated origins), never a shell-joined
 // string; UninstallAdvisory is display text for removal. Version is observed
 // for brew and exact for the other managers; it is not Patronus verification.
+// Attestation is the placed origins' attestation outcome (IM-18):
+// AttestationNotDeclared, AttestationVerifiedByGh or
+// AttestationUnverifiedGhAbsent; GhRun is the gh invocation that established
+// a verified outcome. Both record what happened, never a Patronus claim.
 type Observation struct {
 	Origin            string
 	Reference         string
@@ -69,6 +73,8 @@ type Observation struct {
 	Commands          []Command
 	Executed          []string
 	UninstallAdvisory []string
+	Attestation       string
+	GhRun             *GhRun
 }
 
 // File is one verified member of a placed payload. Path is destination-relative
@@ -139,9 +145,15 @@ func (a Acquired) Validate() error {
 		if len(a.Files) == 0 {
 			return fmt.Errorf("observation: placed origin %s returned no verified files", o.Origin)
 		}
+		if err := o.validateAttestation(); err != nil {
+			return err
+		}
 	} else {
 		if len(a.Files) > 0 {
 			return fmt.Errorf("observation: delegated origin %s returned %d files; manager-owned content is never placed by Patronus", o.Origin, len(a.Files))
+		}
+		if o.Attestation != "" || o.GhRun != nil {
+			return fmt.Errorf("observation: delegated origin %s records an attestation outcome; only placed origins carry pins and attestations", o.Origin)
 		}
 		if o.Version == "" {
 			return fmt.Errorf("observation: delegated origin %s reports no observed version", o.Origin)
@@ -177,6 +189,21 @@ func (a Acquired) Validate() error {
 			return fmt.Errorf("observation: duplicate command export %q", c.Name)
 		}
 		names[c.Name] = true
+	}
+	return nil
+}
+
+// validateAttestation requires a placed observation's attestation outcome to
+// be one of the recorded values ("" is accepted as "not recorded") and a gh
+// run to accompany only a verified outcome.
+func (o Observation) validateAttestation() error {
+	switch o.Attestation {
+	case "", AttestationNotDeclared, AttestationVerifiedByGh, AttestationUnverifiedGhAbsent:
+	default:
+		return fmt.Errorf("observation: %s attestation outcome %q is not one of %s, %s, %s", o.Origin, o.Attestation, AttestationNotDeclared, AttestationVerifiedByGh, AttestationUnverifiedGhAbsent)
+	}
+	if o.GhRun != nil && o.Attestation != AttestationVerifiedByGh {
+		return fmt.Errorf("observation: %s records a gh run with attestation outcome %q; a run accompanies only %s", o.Origin, o.Attestation, AttestationVerifiedByGh)
 	}
 	return nil
 }

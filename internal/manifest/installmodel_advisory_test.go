@@ -200,6 +200,11 @@ func TestAdvisoryFieldsRejectExecutableSubstitutions(t *testing.T) {
 		{"author-undeclares-marked-set", withPins(t, mutateYAML(fixtureAdvisoryYAML, "      declared: true\n", "      declared: false\n"), set), "attestations"},
 		{"author-drops-declaration-marked-set", withPins(t, mutateYAML(fixtureAdvisoryYAML, "    attestations:\n      declared: true\n      repository: fixture-org/engram-fixture\n      workflow: .github/workflows/release.yml\n", ""), set), "attestations"},
 		{"author-other-repository", withPins(t, mutateYAML(fixtureAdvisoryYAML, "      repository: fixture-org/engram-fixture\n", "      repository: other-org/engram-fixture\n"), set), "other-org/engram-fixture"},
+		// T2b (IM-18): the requirement is closed, and a requirement that differs
+		// between the manifest and the marked pin set fails like a changed
+		// publisher identity.
+		{"author-unknown-requirement", withPins(t, mutateYAML(fixtureAdvisoryYAML, "      workflow: .github/workflows/release.yml\n", "      workflow: .github/workflows/release.yml\n      requirement: mandatory\n"), set), "from.github.attestations.requirement"},
+		{"author-requires-marked-optional", withPins(t, mutateYAML(fixtureAdvisoryYAML, "      workflow: .github/workflows/release.yml\n", "      workflow: .github/workflows/release.yml\n      requirement: required\n"), set), "requirement"},
 		{"pins-origin-mismatch", withPins(t, fixtureAdvisoryYAML, wrongOrigin), "patronus"},
 		{"pins-uncovered-platform", withPins(t, fixtureAdvisoryYAML, uncovered), "windows/amd64"},
 	}
@@ -234,5 +239,62 @@ func TestAdvisoryFieldsRejectExecutableSubstitutions(t *testing.T) {
 	var ie *pins.IntegrityError
 	if err == nil || !errors.As(err, &ie) || !ie.Missing {
 		t.Fatalf("pin set without a mark accepted: %v", err)
+	}
+}
+
+// TestAttestationRequirementOmittedMeansOptional (T2b, owner clarification
+// 2026-11-22): a declaration without a requirement validates and reads as
+// optional; the two closed values validate against a pin set marked with the
+// same effective value; an unknown value names the field and both values.
+func TestAttestationRequirementOmittedMeansOptional(t *testing.T) {
+	set := fixturePins(t)
+	p, err := DecodePackage([]byte(withPins(t, fixtureAdvisoryYAML, set)))
+	if err != nil {
+		t.Fatalf("declaration without a requirement rejected: %v", err)
+	}
+	if got := p.From.Github.AttestationRequirement(); got != pins.RequirementOptional {
+		t.Fatalf("omitted requirement reads as %q, want %q", got, pins.RequirementOptional)
+	}
+	for _, requirement := range []string{pins.RequirementRequired, pins.RequirementOptional} {
+		marked := set
+		marked.Attestations = &pins.AttestationDeclaration{Declared: true, Repository: "fixture-org/engram-fixture", Workflow: ".github/workflows/release.yml", Requirement: requirement}
+		marked, err := pins.Mark(marked)
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := withPins(t, mutateYAML(fixtureAdvisoryYAML, "      workflow: .github/workflows/release.yml\n", "      workflow: .github/workflows/release.yml\n      requirement: "+requirement+"\n"), marked)
+		p, err := DecodePackage([]byte(src))
+		if err != nil {
+			t.Fatalf("requirement %s rejected: %v", requirement, err)
+		}
+		if got := p.From.Github.AttestationRequirement(); got != requirement {
+			t.Fatalf("requirement %s reads as %q", requirement, got)
+		}
+	}
+	// Marked optional explicitly, authored with the requirement omitted: the
+	// effective values agree, so no regeneration is demanded.
+	explicit := set
+	explicit.Attestations = &pins.AttestationDeclaration{Declared: true, Repository: "fixture-org/engram-fixture", Workflow: ".github/workflows/release.yml", Requirement: pins.RequirementOptional}
+	explicit, err = pins.Mark(explicit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := DecodePackage([]byte(withPins(t, fixtureAdvisoryYAML, explicit))); err != nil {
+		t.Fatalf("omitted requirement against a set marked optional rejected: %v", err)
+	}
+	unknown := mutateYAML(fixtureAdvisoryYAML, "      workflow: .github/workflows/release.yml\n", "      workflow: .github/workflows/release.yml\n      requirement: mandatory\n")
+	_, err = DecodePackage([]byte(unknown))
+	for _, want := range []string{"from.github.attestations.requirement", "mandatory", pins.RequirementRequired, pins.RequirementOptional} {
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("unknown requirement error %v does not name %q", err, want)
+		}
+	}
+	// A package without attestations is unaffected and carries no requirement.
+	plain, err := DecodePackage([]byte(mutateYAML(fixtureAdvisoryYAML, "    attestations:\n      declared: true\n      repository: fixture-org/engram-fixture\n      workflow: .github/workflows/release.yml\n", "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := plain.From.Github.AttestationRequirement(); got != "" {
+		t.Fatalf("undeclared package reports requirement %q", got)
 	}
 }

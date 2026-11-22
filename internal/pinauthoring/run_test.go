@@ -214,41 +214,64 @@ func TestRunFailedResolutionWritesNothing(t *testing.T) {
 	}
 }
 
-// fixtureChecker records what the resolver asks the attestation verifier and
-// answers deterministically; the cryptographic path is proven in provision.
+// TestMain lets this test binary act as the gh process double when a test
+// re-executes it from PATH (fixture.InstallGhDouble); no test invokes the
+// real gh.
+func TestMain(m *testing.M) {
+	fixture.GhDoubleMain()
+	os.Exit(m.Run())
+}
+
+// fixtureChecker is the in-process stand-in for the gh adapter where a test
+// needs a hook rather than the process boundary; it records what the
+// resolver staged and answers deterministically. The process boundary is
+// exercised by the gh double in TestRunReportsGhVerificationOutcome.
 type fixtureChecker struct {
 	fail  error
 	calls []pins.Attestation
 	seen  [][]byte
 }
 
-func (c *fixtureChecker) Verify(bundle []byte, artifact string, locator pins.Attestation) (*provision.AttestationResult, error) {
-	c.calls = append(c.calls, locator)
+func (c *fixtureChecker) Available() bool { return true }
+
+func (c *fixtureChecker) Verify(_ context.Context, in provision.AttestationInput) (*provision.AttestationResult, error) {
+	bundle, err := os.ReadFile(in.Bundle)
+	if err != nil {
+		return nil, err
+	}
+	c.calls = append(c.calls, in.Locator)
 	c.seen = append(c.seen, bundle)
 	if c.fail != nil {
 		return nil, c.fail
 	}
-	if pins.Sum(bundle) != locator.BundleSHA256 {
+	if pins.Sum(bundle) != in.Locator.BundleSHA256 {
 		return nil, errors.New("fixture checker: bundle digest disagrees with locator")
 	}
-	return &provision.AttestationResult{SourceRepository: "https://github.com/" + locator.Repository}, nil
+	return &provision.AttestationResult{Verified: 1, Run: provision.GhRun{Argv: provision.GhVerifyArgs(in)}}, nil
 }
 
-func TestRunPinsDeclaredAttestationLocator(t *testing.T) {
-	g := fixture.New(t)
-	const repo, tag = "fixture-org/fixture-attested", "v2.0.0"
-	asset := fixture.TarGz(t, "fixture-attested", []byte("#!/bin/sh\necho attested\n"))
-	bundle := []byte(`{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","invented":"bundle"}`)
-	g.Asset(repo, tag, "fixture-attested.tar.gz", asset, true)
-	g.Attestation(t, repo, fixture.Digest(asset), "/bundles/fixture-attested.sigstore.json", bundle)
-	root := fixture.CatalogCopy(t)
-	checker := &fixtureChecker{}
-	opts := fixtureOptions(g, root, "fixture-attested", true)
-	opts.Attest = checker
-	var out bytes.Buffer
-	if err := Run(context.Background(), opts, &out); err != nil {
-		t.Fatalf("deploy: %v\n%s", err, out.String())
-	}
+const (
+	fixtureAttestedRepo       = "fixture-org/fixture-attested"
+	fixtureAttestedTag        = "v2.0.0"
+	fixtureAttestedWorkflow   = ".github/workflows/release.yml"
+	fixtureAttestedBundlePath = "/bundles/fixture-attested.sigstore.json"
+)
+
+// fixtureAttested publishes the attested fixture release with one attestation
+// entry and returns the asset and bundle bytes.
+func fixtureAttested(t *testing.T, g *fixture.GitHub) (asset, bundle []byte) {
+	t.Helper()
+	asset = fixture.TarGz(t, "fixture-attested", []byte("#!/bin/sh\necho attested\n"))
+	bundle = []byte(`{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","invented":"bundle"}`)
+	g.Asset(fixtureAttestedRepo, fixtureAttestedTag, "fixture-attested.tar.gz", asset, true)
+	g.Attestation(t, fixtureAttestedRepo, fixture.Digest(asset), fixtureAttestedBundlePath, bundle)
+	return asset, bundle
+}
+
+// fixtureAttestedLocator asserts the written pin set of fixture-attested
+// carries the bundle locator and the effective requirement, and returns it.
+func fixtureAttestedLocator(t *testing.T, g *fixture.GitHub, root string, bundle []byte) *pins.Attestation {
+	t.Helper()
 	pkg := fixtureDecode(t, root, "fixture-attested")
 	if err := pkg.ValidatePublished(); err != nil {
 		t.Fatal(err)
@@ -258,12 +281,114 @@ func TestRunPinsDeclaredAttestationLocator(t *testing.T) {
 		t.Fatalf("pins = %+v", set)
 	}
 	loc := set.Pins[0].Attestation
-	if loc.BundleURL != g.URL()+"/bundles/fixture-attested.sigstore.json" || loc.BundleSHA256 != pins.Sum(bundle) || loc.Format != "application/vnd.dev.sigstore.bundle.v0.3+json" || loc.Repository != repo || loc.Workflow != ".github/workflows/release.yml" {
+	if loc.BundleURL != g.URL()+fixtureAttestedBundlePath || loc.BundleSHA256 != pins.Sum(bundle) || loc.Format != "application/vnd.dev.sigstore.bundle.v0.3+json" || loc.Repository != fixtureAttestedRepo || loc.Workflow != fixtureAttestedWorkflow {
 		t.Fatalf("locator = %+v", loc)
 	}
-	if set.Attestations == nil || !set.Attestations.Declared || !set.Attestations.Discovered || set.Attestations.Repository != repo {
+	// The fixture manifest omits the requirement: the resolver writes the
+	// effective value so the marked set and the manifest compare equal.
+	if set.Attestations == nil || !set.Attestations.Declared || !set.Attestations.Discovered || set.Attestations.Repository != fixtureAttestedRepo || set.Attestations.Requirement != pins.RequirementOptional {
 		t.Fatalf("declaration = %+v", set.Attestations)
 	}
+	return loc
+}
+
+// TestRunReportsGhVerificationOutcome (T2b slice 6, IM-16, AC-02): with gh
+// present (the process double on PATH) the resolver downloads the asset,
+// stages it with the fetched bundle, runs gh with the declared identity and
+// reports the outcome; the locator is recorded and nothing is written without
+// --deploy. A gh that does not establish verification pins nothing and
+// writes nothing, and its output is in the diagnostic.
+func TestRunReportsGhVerificationOutcome(t *testing.T) {
+	g := fixture.New(t)
+	asset, bundle := fixtureAttested(t, g)
+	gh := fixture.InstallGhDouble(t, 0, fixture.GhSuccessJSON(fixtureAttestedRepo, fixtureAttestedWorkflow, fixture.Hex(asset)), "")
+	root := fixture.CatalogCopy(t)
+	before := fixture.Manifest(t, root, "fixture-attested")
+	var out bytes.Buffer
+	if err := Run(context.Background(), fixtureOptions(g, root, "fixture-attested", false), &out); err != nil {
+		t.Fatalf("preview: %v\n%s", err, out.String())
+	}
+	if after := fixture.Manifest(t, root, "fixture-attested"); !bytes.Equal(before, after) {
+		t.Fatal("preview wrote the manifest")
+	}
+	if text := out.String(); !strings.Contains(text, "verified through gh") || strings.Contains(text, "warning") || !strings.Contains(text, "bundleUrl") {
+		t.Fatalf("preview output lacks the gh outcome or the locator, or warns:\n%s", text)
+	}
+	calls := gh.Invocations(t)
+	if len(calls) != 1 {
+		t.Fatalf("gh invoked %d times during preview, want 1: %+v", len(calls), calls)
+	}
+	args := calls[0].Args
+	if len(args) != 11 || args[0] != "attestation" || args[1] != "verify" || args[3] != "--repo" || args[4] != fixtureAttestedRepo || args[5] != "--signer-workflow" || args[6] != fixtureAttestedRepo+"/"+fixtureAttestedWorkflow || args[7] != "--format" || args[8] != "json" || args[9] != "--bundle" {
+		t.Fatalf("gh argv = %q", args)
+	}
+	if calls[0].PayloadSHA256 != fixture.Digest(asset) || calls[0].BundleSHA256 != pins.Sum(bundle) {
+		t.Fatalf("gh saw payload %s bundle %s, want %s and %s", calls[0].PayloadSHA256, calls[0].BundleSHA256, fixture.Digest(asset), pins.Sum(bundle))
+	}
+	out.Reset()
+	if err := Run(context.Background(), fixtureOptions(g, root, "fixture-attested", true), &out); err != nil {
+		t.Fatalf("deploy: %v\n%s", err, out.String())
+	}
+	fixtureAttestedLocator(t, g, root, bundle)
+	if !strings.Contains(out.String(), "verified through gh") {
+		t.Fatalf("deploy output lacks the gh outcome:\n%s", out.String())
+	}
+
+	// gh present but verification not established: nothing pinned, nothing
+	// written, the diagnostic carries gh's output.
+	const stderrText = "✗ Verification failed: signing certificate names another repository"
+	fixture.InstallGhDouble(t, 1, "", stderrText)
+	root2 := fixture.CatalogCopy(t)
+	before = fixture.Manifest(t, root2, "fixture-attested")
+	err := Run(context.Background(), fixtureOptions(g, root2, "fixture-attested", true), &out)
+	if err == nil || !strings.Contains(err.Error(), stderrText) {
+		t.Fatalf("unverified bundle pinned or gh output missing: %v", err)
+	}
+	if after := fixture.Manifest(t, root2, "fixture-attested"); !bytes.Equal(before, after) {
+		t.Fatal("failed attestation resolution wrote the manifest")
+	}
+}
+
+// TestRunRecordsLocatorOnlyWhenGhIsAbsent (T2b slice 6, IM-16, AC-02): with
+// gh absent on the authoring host the resolver records the bundle locator
+// and digest only, says so, and still writes nothing without --deploy.
+func TestRunRecordsLocatorOnlyWhenGhIsAbsent(t *testing.T) {
+	fixture.RemoveGh(t)
+	g := fixture.New(t)
+	_, bundle := fixtureAttested(t, g)
+	root := fixture.CatalogCopy(t)
+	before := fixture.Manifest(t, root, "fixture-attested")
+	var out bytes.Buffer
+	if err := Run(context.Background(), fixtureOptions(g, root, "fixture-attested", false), &out); err != nil {
+		t.Fatalf("preview without gh: %v\n%s", err, out.String())
+	}
+	if after := fixture.Manifest(t, root, "fixture-attested"); !bytes.Equal(before, after) {
+		t.Fatal("preview wrote the manifest")
+	}
+	if text := out.String(); !strings.Contains(text, "gh is absent") || !strings.Contains(text, "without verification") || strings.Contains(text, "verified through gh") {
+		t.Fatalf("preview output does not say the locator was recorded without verification:\n%s", text)
+	}
+	if err := Run(context.Background(), fixtureOptions(g, root, "fixture-attested", true), &out); err != nil {
+		t.Fatalf("deploy without gh: %v\n%s", err, out.String())
+	}
+	fixtureAttestedLocator(t, g, root, bundle)
+}
+
+// TestRunPinsDeclaredAttestationLocator: the in-process checker sees the
+// staged bundle bytes and the locator the resolver records; a checker that
+// rejects pins nothing and writes nothing.
+func TestRunPinsDeclaredAttestationLocator(t *testing.T) {
+	g := fixture.New(t)
+	_, bundle := fixtureAttested(t, g)
+	root := fixture.CatalogCopy(t)
+	checker := &fixtureChecker{}
+	opts := fixtureOptions(g, root, "fixture-attested", true)
+	opts.Attest = checker
+	var out bytes.Buffer
+	if err := Run(context.Background(), opts, &out); err != nil {
+		t.Fatalf("deploy: %v\n%s", err, out.String())
+	}
+	loc := fixtureAttestedLocator(t, g, root, bundle)
 	if len(checker.calls) != 1 || !bytes.Equal(checker.seen[0], bundle) || checker.calls[0] != *loc {
 		t.Fatalf("verifier was asked %+v", checker.calls)
 	}
@@ -271,11 +396,11 @@ func TestRunPinsDeclaredAttestationLocator(t *testing.T) {
 		t.Fatalf("declared attestation produced a warning:\n%s", out.String())
 	}
 
-	// A bundle the verifier rejects is never pinned and nothing is written.
+	// A bundle the checker rejects is never pinned and nothing is written.
 	root2 := fixture.CatalogCopy(t)
 	before := fixture.Manifest(t, root2, "fixture-attested")
 	opts = fixtureOptions(g, root2, "fixture-attested", true)
-	opts.Attest = &fixtureChecker{fail: &provision.AttestationError{Stage: provision.StageIdentity, Err: errors.New("other publisher")}}
+	opts.Attest = &fixtureChecker{fail: &provision.AttestationError{Stage: provision.StageGhVerify, Err: errors.New("other publisher")}}
 	err := Run(context.Background(), opts, &out)
 	if err == nil || !strings.Contains(err.Error(), "other publisher") {
 		t.Fatalf("rejected bundle pinned: %v", err)
@@ -412,12 +537,14 @@ type fixtureEditingChecker struct {
 	done  bool
 }
 
-func (c *fixtureEditingChecker) Verify(bundle []byte, artifact string, locator pins.Attestation) (*provision.AttestationResult, error) {
+func (c *fixtureEditingChecker) Available() bool { return true }
+
+func (c *fixtureEditingChecker) Verify(ctx context.Context, in provision.AttestationInput) (*provision.AttestationResult, error) {
 	if !c.done {
 		c.done = true
 		c.edit()
 	}
-	return c.inner.Verify(bundle, artifact, locator)
+	return c.inner.Verify(ctx, in)
 }
 
 // TestParseChecksumsDistinguishesAbsentFromMalformed (F21, IM-16): a

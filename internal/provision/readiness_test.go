@@ -466,3 +466,100 @@ func TestPrepareDerivesPlacementAndSwitchEffectsFromChosenOrigin(t *testing.T) {
 		t.Fatalf("selection does not carry the recorded origin: %+v", sel)
 	}
 }
+
+// readinessAttestedCatalog is readinessCatalog with fixture-scan declaring a
+// publisher attestation at the given requirement ("" leaves it omitted) and
+// every pin carrying a bundle locator, marked through pins.Mark.
+func readinessAttestedCatalog(t *testing.T, requirement string) *registry.InstallModelCatalog {
+	t.Helper()
+	cat := readinessCatalog(t)
+	scan := cat.FindPackage("fixture-scan").Manifest
+	g := scan.From.Github
+	g.Attestations = &pins.AttestationDeclaration{Declared: true, Repository: g.Repository, Workflow: ".github/workflows/release.yml", Requirement: requirement}
+	set := *g.Pins
+	set.Pins = append([]pins.Pin(nil), set.Pins...)
+	for i := range set.Pins {
+		set.Pins[i].Attestation = &pins.Attestation{BundleURL: set.Pins[i].URL + ".sigstore.json", BundleSHA256: "sha256:" + strings.Repeat("33", 32), Format: "application/vnd.dev.sigstore.bundle.v0.3+json", Repository: g.Repository, Workflow: ".github/workflows/release.yml"}
+	}
+	set.Attestations = &pins.AttestationDeclaration{Declared: true, Repository: g.Repository, Workflow: ".github/workflows/release.yml", Requirement: g.Attestations.EffectiveRequirement()}
+	marked, err := pins.Mark(set)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.Pins = &marked
+	return cat
+}
+
+// TestPrepareRequiredAttestationNeedsGh (T2b slice 1, IM-18, IM-22, AC-06): a
+// required attestation implies gh as a need; with gh absent the item is
+// blocked at preflight with BlockNeed naming gh, so nothing is ever fetched
+// for it; with gh present the item is unblocked and still lists the need.
+func TestPrepareRequiredAttestationNeedsGh(t *testing.T) {
+	cat := readinessAttestedCatalog(t, pins.RequirementRequired)
+	req := readinessRequest("fixture-hook")
+	plan, err := Prepare(cat, req) // readinessRequest's presence probe has no gh
+	if err != nil {
+		t.Fatal(err)
+	}
+	scan := readinessItem(t, plan, "fixture-scan")
+	if scan.Blocked == nil || scan.Blocked.Reason != diff.BlockNeed || !reflect.DeepEqual(scan.Blocked.Tried, []string{manifest.AttestationTool}) || !strings.Contains(scan.Blocked.Detail, "gh") {
+		t.Fatalf("required attestation without gh not blocked as a missing need: %+v", scan.Blocked)
+	}
+	if !reflect.DeepEqual(scan.Needs, []string{manifest.AttestationTool}) || scan.Attestation != pins.RequirementRequired {
+		t.Fatalf("needs = %v attestation = %q", scan.Needs, scan.Attestation)
+	}
+	if scan.Intent == nil || scan.Intent.Blocked != scan.Blocked {
+		t.Fatalf("intent does not carry the block: %+v", scan.Intent)
+	}
+	if hasWarning(plan.Warnings, "digest verification alone") {
+		t.Fatalf("a required attestation must block, never warn about digest-only placement: %v", plan.Warnings)
+	}
+	req.Present = selectPresent("git", "npm", "brew", "mise", "docker", "fixture-viewer", "gh")
+	plan, err = Prepare(cat, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scan := readinessItem(t, plan, "fixture-scan"); scan.Blocked != nil || !reflect.DeepEqual(scan.Needs, []string{manifest.AttestationTool}) {
+		t.Fatalf("with gh present: blocked %+v needs %v", scan.Blocked, scan.Needs)
+	}
+}
+
+// TestPrepareOptionalAttestationSuggestsGhWithTailoredWarning (T2b slices 2
+// and 5, IM-18, IM-22): an optional attestation, explicit or omitted, implies
+// gh as a suggestion; with gh absent the item is not blocked and the plan
+// carries the tailored warning naming the package and digest-only placement;
+// with gh present there is no warning.
+func TestPrepareOptionalAttestationSuggestsGhWithTailoredWarning(t *testing.T) {
+	for name, requirement := range map[string]string{"explicit optional": pins.RequirementOptional, "omitted requirement": ""} {
+		t.Run(name, func(t *testing.T) {
+			cat := readinessAttestedCatalog(t, requirement)
+			plan, err := Prepare(cat, readinessRequest("fixture-hook"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			scan := readinessItem(t, plan, "fixture-scan")
+			if scan.Blocked != nil {
+				t.Fatalf("optional attestation blocked: %+v", scan.Blocked)
+			}
+			if len(scan.Needs) != 0 || !reflect.DeepEqual(scan.Suggests, []string{manifest.AttestationTool}) || scan.Attestation != pins.RequirementOptional {
+				t.Fatalf("needs = %v suggests = %v attestation = %q", scan.Needs, scan.Suggests, scan.Attestation)
+			}
+			want := "attestation for fixture-scan will not be verified: gh is absent; installing on digest verification alone"
+			if !hasWarning(scan.Warnings, want) || !hasWarning(plan.Warnings, want) {
+				t.Fatalf("tailored warning missing: item %v plan %v", scan.Warnings, plan.Warnings)
+			}
+			if hasWarning(scan.Warnings, "advisory, never blocks") {
+				t.Fatalf("generic suggestion text duplicated the tailored warning: %v", scan.Warnings)
+			}
+			req := readinessRequest("fixture-hook")
+			req.Present = selectPresent("git", "npm", "brew", "mise", "docker", "fixture-viewer", "gh")
+			plan, err = Prepare(cat, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scan := readinessItem(t, plan, "fixture-scan"); scan.Blocked != nil || hasWarning(scan.Warnings, "gh") {
+				t.Fatalf("with gh present: blocked %+v warnings %v", scan.Blocked, scan.Warnings)
+			}
+		})
+	}
+}

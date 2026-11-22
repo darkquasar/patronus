@@ -114,6 +114,7 @@ func TestIntegrityMarkDetectsEditing(t *testing.T) {
 		"attestation-bundle":  func(s *PinSet) { s.Pins[1].Attestation.BundleSHA256 = "sha256:" + strings.Repeat("fe", 32) },
 		"attestation-declare": func(s *PinSet) { s.Attestations.Declared = false },
 		"attestation-found":   func(s *PinSet) { s.Attestations.Discovered = true },
+		"attestation-require": func(s *PinSet) { s.Attestations.Requirement = RequirementRequired },
 		"dropped-pin":         func(s *PinSet) { s.Pins = s.Pins[:1] },
 		"encoding":            func(s *PinSet) { s.Encoding = 2 },
 	}
