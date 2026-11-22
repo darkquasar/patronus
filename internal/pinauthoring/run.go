@@ -63,8 +63,10 @@ type Options struct {
 	BuildOut string
 	BaseURL  string
 
-	// Attest verifies a declared attestation bundle at authoring time (nil:
-	// the embedded trust material through provision.AttestationVerifier).
+	// Attest verifies a declared attestation at authoring time when the
+	// verifying tool is present (nil: provision.GhAttestationChecker, the
+	// GitHub CLI on PATH). When it reports gh absent, the locator is recorded
+	// without verification and the output says so (IM-16).
 	Attest provision.AttestationChecker
 }
 
@@ -229,11 +231,7 @@ func newResolver(opts Options, w io.Writer) (*resolver, error) {
 	}
 	attest := opts.Attest
 	if attest == nil {
-		trust, err := provision.EmbeddedTrustMaterial()
-		if err != nil {
-			return nil, err
-		}
-		attest = &provision.AttestationVerifier{Trust: trust, Now: func() time.Time { return now }}
+		attest = &provision.GhAttestationChecker{}
 	}
 	return &resolver{opts: opts, fetch: fetch, now: now, attest: attest, out: w}, nil
 }

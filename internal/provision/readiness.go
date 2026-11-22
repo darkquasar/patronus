@@ -71,19 +71,23 @@ type Request struct {
 }
 
 // Item is one plan item: its closure member, its host needs (declared plus
-// the selected origin's implied need) and suggestions, and for a package the
+// the selected origin's implied need, plus gh for a required attestation) and
+// suggestions (plus gh for an optional attestation), and for a package the
 // selection with the choice that decided it and the package intent. Blocked
 // is the first reason the item cannot proceed; Warnings carry advisories,
-// overridden choices and switches.
+// overridden choices and switches. Attestation is the effective attestation
+// requirement of the selected origin (pins.RequirementRequired or
+// pins.RequirementOptional), "" when it declares none (IM-18, IM-22).
 type Item struct {
-	Member    Member
-	Needs     []string
-	Suggests  []string
-	Selection *Selection
-	Chosen    Choice
-	Intent    *diff.PackageIntent
-	Blocked   *diff.Block
-	Warnings  []string
+	Member      Member
+	Needs       []string
+	Suggests    []string
+	Selection   *Selection
+	Chosen      Choice
+	Intent      *diff.PackageIntent
+	Blocked     *diff.Block
+	Warnings    []string
+	Attestation string
 }
 
 // Effect is one explicit effect the deploy would authorize: a package or
@@ -196,7 +200,7 @@ func Prepare(cat *registry.InstallModelCatalog, req Request) (*Plan, error) {
 			}
 		}
 		for _, s := range absent(it.Suggests, present) {
-			it.Warnings = append(it.Warnings, fmt.Sprintf("%s suggests %s, which is absent (advisory, never blocks)", m.Label(), s))
+			it.Warnings = append(it.Warnings, suggestionWarning(it, s))
 		}
 		if it.Intent != nil {
 			it.Intent.Blocked = it.Blocked
@@ -275,6 +279,19 @@ func preparePackage(it *Item, pkg manifest.Package, req Request, choices []Choic
 	if need := manifest.ImpliedNeed(d.Origin); need != "" {
 		it.Needs = append(append([]string(nil), pkg.Needs...), need)
 	}
+	// A declared attestation implies the GitHub CLI (IM-18, IM-22): a need
+	// when required, so the existing need block stops the item at preflight
+	// with zero fetches; a suggestion when optional, warned about below.
+	if d.Origin == manifest.OriginGithub {
+		if requirement := pkg.From.Github.AttestationRequirement(); requirement != "" {
+			it.Attestation = requirement
+			if requirement == pins.RequirementRequired {
+				it.Needs = appendTool(it.Needs, manifest.AttestationTool)
+			} else {
+				it.Suggests = appendTool(it.Suggests, manifest.AttestationTool)
+			}
+		}
+	}
 	if !*req.GlobalWritable && packageScope(*it, req) == ScopeGlobal && it.Blocked == nil {
 		it.Blocked = &diff.Block{Reason: diff.BlockOwnership, Detail: fmt.Sprintf("%s lands machine-wide, but the machine-wide package destinations are not writable by this user; nothing is installed until that permission is available", it.Member.Label())}
 	}
@@ -296,6 +313,28 @@ func preparePackage(it *Item, pkg manifest.Package, req Request, choices []Choic
 		it.Warnings = append(it.Warnings, fmt.Sprintf("package %s: origin switch from %s (recorded) to %s selected by %s; a switch needs explicit confirmation beyond --deploy", pkg.Name, sel.Recorded, d.Origin, d.Chosen.Owner))
 	}
 	return nil
+}
+
+// appendTool returns a copy of tools with tool added once; the manifest's own
+// slice is never extended in place.
+func appendTool(tools []string, tool string) []string {
+	out := append([]string(nil), tools...)
+	for _, t := range out {
+		if t == tool {
+			return out
+		}
+	}
+	return append(out, tool)
+}
+
+// suggestionWarning renders the advisory for an absent suggestion. The gh
+// suggestion an optional attestation implies gets the IM-18 text: the item is
+// installed on digest verification alone, and the record will say so.
+func suggestionWarning(it Item, tool string) string {
+	if tool == manifest.AttestationTool && it.Attestation == pins.RequirementOptional {
+		return fmt.Sprintf("attestation for %s will not be verified: gh is absent; installing on digest verification alone", it.Member.Name)
+	}
+	return fmt.Sprintf("%s suggests %s, which is absent (advisory, never blocks)", it.Member.Label(), tool)
 }
 
 func absent(tools []string, present func(string) bool) []string {

@@ -78,7 +78,7 @@ func TestInstallModelCatalogContent(t *testing.T) {
 		}
 	}
 
-	implied := map[string]bool{}
+	implied := map[string]bool{manifest.AttestationTool: true} // gh: implied by an attestation declaration (IM-22)
 	for _, o := range manifest.OriginList() {
 		if n := manifest.ImpliedNeed(o); n != "" {
 			implied[n] = true
@@ -112,10 +112,11 @@ func TestInstallModelCatalogContent(t *testing.T) {
 				}
 			}
 			// IM-16: publisher attestations were discovered but the manifest
-			// does not require them; surfaced here as the repeatable warning
-			// the offline check owes the maintainer (F22).
+			// does not declare them; surfaced here as the repeatable warning
+			// the offline check owes the maintainer (F22). Verification is
+			// gh's at install time (IM-18), never in-process.
 			if set.Attestations != nil && set.Attestations.Discovered && !set.Attestations.Declared {
-				t.Logf("warning: package %s: publisher attestations exist for its %s pins but the manifest does not declare them; add from.github.attestations to require verification", m.Name, origin)
+				t.Logf("warning: package %s: publisher attestations exist for its %s pins but the manifest does not declare them; add from.github.attestations (with requirement required or optional) to have gh verify them at install", m.Name, origin)
 			}
 		}
 		// All runnable references exact (IM-10).

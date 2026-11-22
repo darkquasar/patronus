@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"regexp"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/darkquasar/patronus/internal/manifest"
 	"github.com/darkquasar/patronus/internal/pins"
+	"github.com/darkquasar/patronus/internal/provision"
 )
 
 // GitHub resolution (IM-16): per declared platform, the digest comes from the
@@ -117,7 +119,7 @@ func (r *resolver) resolveGithub(ctx context.Context, pkg *manifest.Package, exi
 	discovered := false
 	for i := range set.Pins {
 		pin := &set.Pins[i]
-		found, locator, err := r.githubAttestation(ctx, g, pin, declared)
+		found, locator, err := r.githubAttestation(ctx, pkg.Name, g, pin, declared)
 		switch {
 		case err != nil && declared:
 			return fail(pin.Name(), "declared attestation", err)
@@ -140,7 +142,9 @@ func (r *resolver) resolveGithub(ctx context.Context, pkg *manifest.Package, exi
 	}
 	switch {
 	case declared:
-		set.Attestations = &pins.AttestationDeclaration{Declared: true, Discovered: discovered, Repository: g.Attestations.Repository, Workflow: g.Attestations.Workflow}
+		// The effective requirement is written (optional when omitted) so the
+		// marked set and the manifest compare equal (IM-18).
+		set.Attestations = &pins.AttestationDeclaration{Declared: true, Discovered: discovered, Repository: g.Attestations.Repository, Workflow: g.Attestations.Workflow, Requirement: g.Attestations.EffectiveRequirement()}
 	case discovered:
 		set.Attestations = &pins.AttestationDeclaration{Declared: false, Discovered: true}
 	}
@@ -397,12 +401,16 @@ func (r *resolver) githubAttestationEntries(ctx context.Context, repo, digest st
 
 // githubAttestation queries the attestations API for the pin's digest,
 // through every page. For a declared attestation it fetches each entry's
-// bundle through the hardened transport, records its locator and verifies it
-// against the declared identity before it is pinned. An entry that only
-// inlines its bundle has no durable location to pin; it is never silently
-// skipped: the diagnostic names it when no other entry verifies. For an
-// undeclared package it only reports discovery.
-func (r *resolver) githubAttestation(ctx context.Context, g *manifest.GithubOrigin, pin *pins.Pin, declared bool) (bool, *pins.Attestation, error) {
+// bundle through the hardened transport and records its locator. With gh
+// present on the authoring host (IM-16) it downloads the asset, stages it with
+// the bundle and has gh verify the pair against the declared identity before
+// the locator is pinned, reporting the outcome; with gh absent it records the
+// first durable locator without verification and says so (install-time
+// verification through gh still applies, IM-18). An entry that only inlines
+// its bundle has no durable location to pin; it is never silently skipped:
+// the diagnostic names it when no other entry is usable. For an undeclared
+// package it only reports discovery.
+func (r *resolver) githubAttestation(ctx context.Context, pkgName string, g *manifest.GithubOrigin, pin *pins.Pin, declared bool) (bool, *pins.Attestation, error) {
 	entries, err := r.githubAttestationEntries(ctx, g.Repository, pin.SHA256)
 	if err != nil {
 		return false, nil, err
@@ -412,6 +420,25 @@ func (r *resolver) githubAttestation(ctx context.Context, g *manifest.GithubOrig
 	}
 	if !declared {
 		return true, nil, nil
+	}
+	verify := r.attest.Available()
+	var payload []byte
+	var dir string
+	if verify {
+		// gh verifies a file: the asset is downloaded through the hardened
+		// transport and must hash to the pin before it is staged.
+		payload, err = r.fetch.FetchWithHeader(ctx, pin.URL, r.downloadHeader(), githubAssetLimit)
+		if err != nil {
+			return true, nil, fmt.Errorf("download asset for gh verification: %w", err)
+		}
+		if got := pins.Sum(payload); got != pin.SHA256 {
+			return true, nil, fmt.Errorf("downloaded asset hashes to %s, resolved pin %s; nothing is verified or pinned", got, pin.SHA256)
+		}
+		dir, err = os.MkdirTemp("", "patronus-pin-attestation-")
+		if err != nil {
+			return true, nil, err
+		}
+		defer os.RemoveAll(dir)
 	}
 	var reasons []string
 	inlineOnly := 0
@@ -437,14 +464,28 @@ func (r *resolver) githubAttestation(ctx context.Context, g *manifest.GithubOrig
 			continue
 		}
 		locator := &pins.Attestation{BundleURL: entry.BundleURL, BundleSHA256: pins.Sum(bundle), Format: header.MediaType, Repository: g.Attestations.Repository, Workflow: g.Attestations.Workflow}
-		if _, err := r.attest.Verify(bundle, pin.SHA256, *locator); err != nil {
+		if !verify {
+			fmt.Fprintf(r.out, "note: package %s: gh is absent on this host; recorded the attestation locator for %s without verification (install-time verification through gh still applies, IM-18)\n", pkgName, path.Base(pin.URL))
+			return true, locator, nil
+		}
+		in, err := provision.PrepareAttestationInput(dir, payload, pin.SHA256, bundle, *locator)
+		if err != nil {
 			reasons = append(reasons, fmt.Sprintf("entry %d: %v", i+1, err))
 			continue
 		}
+		res, err := r.attest.Verify(ctx, in)
+		if err != nil {
+			reasons = append(reasons, fmt.Sprintf("entry %d: %v", i+1, err))
+			continue
+		}
+		fmt.Fprintf(r.out, "package %s: attestation for %s verified through gh (%d verified attestation(s) reported, exit %d; gh's result is an observation, not a Patronus claim)\n", pkgName, path.Base(pin.URL), res.Verified, res.Run.ExitCode)
 		return true, locator, nil
 	}
 	if inlineOnly > 0 {
 		reasons = append(reasons, fmt.Sprintf("%d inline-only entries (a bundle without bundle_url) were not considered; Patronus pins a bundle only at a durable location it can re-fetch and re-verify", inlineOnly))
 	}
-	return true, nil, fmt.Errorf("no published attestation verifies for %s %s among %d listed: %s", g.Attestations.Repository, g.Attestations.Workflow, len(entries), strings.Join(reasons, "; "))
+	if !verify {
+		return true, nil, fmt.Errorf("no published attestation has a usable bundle for %s %s among %d listed: %s", g.Attestations.Repository, g.Attestations.Workflow, len(entries), strings.Join(reasons, "; "))
+	}
+	return true, nil, fmt.Errorf("no published attestation verifies through gh for %s %s among %d listed: %s", g.Attestations.Repository, g.Attestations.Workflow, len(entries), strings.Join(reasons, "; "))
 }

@@ -1,454 +1,313 @@
 package provision
 
 import (
-	_ "embed"
-	"encoding/hex"
+	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
-
-	"github.com/sigstore/sigstore-go/pkg/bundle"
-	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
-	"github.com/sigstore/sigstore-go/pkg/root"
-	"github.com/sigstore/sigstore-go/pkg/verify"
 
 	"github.com/darkquasar/patronus/internal/pins"
 )
 
-// Attestation verification (IM-18, plan "Attestations and fetch"): a declared
-// publisher attestation binds the obtained artifact's digest to the declared
-// repository and workflow identity. The adapter wraps the pinned sigstore-go
-// verifier behind one call; trust material is embedded and pinned, never
-// refreshed over the network and never read from $HOME/.sigstore.
+// Attestation verification (IM-18, plan "Attestations and fetch", amended
+// 2026-11-22): Patronus verifies nothing in-process and embeds no trust
+// material. A declared publisher attestation is verified by the GitHub CLI
+// (`gh attestation verify`), a host tool the declaration implies (IM-22) and
+// that Patronus never installs, updates or authenticates. The adapter below
+// runs gh at the process boundary with an argument list (no shell), bounded
+// in time and output, and records its exit status and output as an
+// observation. gh's outcome is evidence Patronus records, never a Patronus
+// verification claim.
 
-// Attestation failure stages, in the order the verifier reaches them. Every
-// stage fails before any payload decode.
+// Attestation failure stages, in the order the adapter reaches them. Every
+// stage fails before any payload decode (I-6).
 const (
-	StageTrustMaterial = "trust-material" // the pinned trust document is stale or unusable
-	StageBundleDigest  = "bundle-digest"  // the fetched bundle is not the pinned bundle
-	StageBundleDecode  = "bundle-decode"  // the bundle is not a Sigstore bundle this verifier reads
-	StageVerification  = "verification"   // signature, timestamp, chain or artifact digest failed
-	StageIdentity      = "identity"       // signed by an identity other than the declared publisher
+	StageBundleDigest = "bundle-digest" // the fetched bundle is not the pinned bundle
+	StageGhAbsent     = "gh-absent"     // gh cannot be found; a required attestation fails closed
+	StageGhRun        = "gh-run"        // gh could not be started, timed out or was cancelled
+	StageGhVerify     = "gh-verify"     // gh exited non-zero: verification not established
+	StageGhOutput     = "gh-output"     // gh exited 0 but its output is not a verification result
 )
 
-// GitHubActionsIssuer is the OIDC issuer of GitHub Actions workflow identities.
-const GitHubActionsIssuer = "https://token.actions.githubusercontent.com"
-
-// trustMaterialSchema is the patronus trust document version. Version 2 adds
-// the declared evidence policy, the authenticated source and the validity
-// statement.
-const trustMaterialSchema = 2
-
-// EvidencePolicy is the fixed verification evidence a trust document
-// requires. The document declares it; it is never derived from which keys
-// happen to be present, so an incomplete root cannot weaken verification.
-type EvidencePolicy string
-
+// Attestation outcomes recorded on an acquisition (Observation.Attestation).
+// They describe what happened, never a Patronus verification claim.
 const (
-	// PolicyPublicGood is the Sigstore Public Good policy: one verified
-	// transparency log inclusion, one observer timestamp (the log's
-	// integrated time or an RFC 3161 timestamp) and one signed certificate
-	// timestamp from a pinned CT log.
-	PolicyPublicGood EvidencePolicy = "public-good"
-	// PolicyTimestampAuthority is the private-instance policy without a
-	// transparency log: one RFC 3161 signed timestamp from a pinned TSA.
-	PolicyTimestampAuthority EvidencePolicy = "timestamp-authority"
+	AttestationNotDeclared        = "not-declared"         // the package declares no attestation: digest-only by design
+	AttestationVerifiedByGh       = "verified-by-gh"       // gh exited 0 and reported at least one verified attestation
+	AttestationUnverifiedGhAbsent = "unverified-gh-absent" // optional attestation, gh absent: placed on digest verification alone
 )
 
-// TrustSource records where the embedded trusted root was taken from so its
-// provenance can be re-checked at release time: the Go module path and
-// version that shipped it, the file inside that module and that file's
-// SHA-256.
-type TrustSource struct {
-	Module  string `json:"module"`
-	Version string `json:"version"`
-	File    string `json:"file"`
-	SHA256  string `json:"sha256"`
+// Bounds on one gh invocation.
+const (
+	GhVerifyTimeout = 2 * time.Minute // wall-clock bound on one gh run, inside the caller's context
+	GhOutputLimit   = 4 << 20         // bytes of stdout the adapter reads: gh's JSON carries the verified bundles
+	GhStderrLimit   = 64 << 10        // bytes of stderr the adapter reads
+	GhRecordLimit   = 8 << 10         // bytes of each stream kept on the observation
+)
+
+// GhRun is one gh invocation as Patronus observed it: the exact argument list
+// (never a shell string), the exit status (-1 when gh did not run to an exit)
+// and the bounded head of each stream.
+type GhRun struct {
+	Argv     []string
+	ExitCode int
+	Stdout   string
+	Stderr   string
 }
 
-//go:embed attestation_trusted_root.json
-var embeddedTrustMaterial []byte
-
-// TrustMaterial is the pinned verifier trust document: a Sigstore trusted
-// root plus the date it was pinned and the horizon after which it is treated
-// as stale. The library validates certificates at observer time but has no
-// notion of the document's own age, so the horizon is the fail-closed check
-// (I-6): past it, verification refuses with a named diagnostic instead of
-// trusting keys nobody has re-confirmed.
-type TrustMaterial struct {
-	Pinned   time.Time
-	Horizon  time.Time
-	Policy   EvidencePolicy
-	Source   TrustSource
-	Validity string // the document's own statement of its validity policy
-
-	// HasTransparencyLog and HasCertificateTransparency report which evidence
-	// the pinned root carries; ParseTrustMaterial requires the keys the
-	// declared policy needs, and the policy, not these flags, drives the
-	// verifier.
-	HasTransparencyLog         bool
-	HasCertificateTransparency bool
-	HasTimestampAuthority      bool
-
-	root *root.TrustedRoot
+// AttestationInput is what a checker verifies: the path of a temporary file
+// holding the digest-verified payload, the pinned digest those bytes were
+// checked against, the path of the digest-checked bundle ("" when the
+// locator records none) and the declared identity. PrepareAttestationInput builds it.
+type AttestationInput struct {
+	Payload string
+	SHA256  string
+	Bundle  string
+	Locator pins.Attestation
 }
 
-type trustDocument struct {
-	SchemaVersion int             `json:"schemaVersion"`
-	Pinned        string          `json:"pinned"`
-	Horizon       string          `json:"horizon"`
-	Policy        EvidencePolicy  `json:"policy"`
-	Source        TrustSource     `json:"source"`
-	Validity      string          `json:"validity"`
-	TrustedRoot   json.RawMessage `json:"trustedRoot"`
+// AttestationResult is a verification gh established: how many attestations
+// it reported as verified and the run that reported them.
+type AttestationResult struct {
+	Verified int
+	Run      GhRun
 }
 
-// ParseTrustMaterial decodes a patronus trust document. The embedded trusted
-// root is parsed with root.NewTrustedRootFromJSON, the library's offline
-// pinned-root path; no TUF client is involved.
-func ParseTrustMaterial(doc []byte) (*TrustMaterial, error) {
-	var d trustDocument
-	if err := json.Unmarshal(doc, &d); err != nil {
-		return nil, &TrustMaterialError{Reason: fmt.Sprintf("trust document is not JSON: %v", err)}
-	}
-	if d.SchemaVersion != trustMaterialSchema {
-		return nil, &TrustMaterialError{Reason: fmt.Sprintf("trust document schema %d is not %d", d.SchemaVersion, trustMaterialSchema)}
-	}
-	pinned, err := time.Parse(time.RFC3339, d.Pinned)
-	if err != nil {
-		return nil, &TrustMaterialError{Reason: fmt.Sprintf("trust document pin date %q: %v", d.Pinned, err)}
-	}
-	horizon, err := time.Parse(time.RFC3339, d.Horizon)
-	if err != nil {
-		return nil, &TrustMaterialError{Reason: fmt.Sprintf("trust document horizon %q: %v", d.Horizon, err)}
-	}
-	if !horizon.After(pinned) {
-		return nil, &TrustMaterialError{Pinned: pinned, Horizon: horizon, Reason: "trust document horizon does not follow its pin date"}
-	}
-	if len(d.TrustedRoot) == 0 {
-		return nil, &TrustMaterialError{Pinned: pinned, Horizon: horizon, Reason: "trust document carries no trusted root"}
-	}
-	tr, err := root.NewTrustedRootFromJSON(d.TrustedRoot)
-	if err != nil {
-		return nil, &TrustMaterialError{Pinned: pinned, Horizon: horizon, Reason: fmt.Sprintf("trusted root unusable: %v", err)}
-	}
-	m := &TrustMaterial{
-		Pinned: pinned, Horizon: horizon, Policy: d.Policy, Source: d.Source, Validity: d.Validity, root: tr,
-		HasTransparencyLog:         len(tr.RekorLogs()) > 0,
-		HasCertificateTransparency: len(tr.CTLogs()) > 0,
-		HasTimestampAuthority:      len(tr.TimestampingAuthorities()) > 0,
-	}
-	fail := func(reason string) (*TrustMaterial, error) {
-		return nil, &TrustMaterialError{Pinned: pinned, Horizon: horizon, Reason: reason}
-	}
-	if d.Source.Module == "" || d.Source.Version == "" || d.Source.File == "" || !pins.ValidDigest(d.Source.SHA256) {
-		return fail("trust document names no authenticated source (module, version, file and sha256:<64 hex> of the trusted root file)")
-	}
-	switch d.Policy {
-	case PolicyPublicGood:
-		if !m.HasTransparencyLog {
-			return fail("policy public-good requires a transparency log key, but the trusted root pins none")
-		}
-		if !m.HasCertificateTransparency {
-			return fail("policy public-good requires a certificate transparency log key, but the trusted root pins none")
-		}
-	case PolicyTimestampAuthority:
-		if !m.HasTimestampAuthority {
-			return fail("policy timestamp-authority requires a timestamp authority, but the trusted root pins none")
-		}
-	case "":
-		return fail("trust document declares no evidence policy (public-good or timestamp-authority)")
-	default:
-		return fail(fmt.Sprintf("trust document declares unknown evidence policy %q (want public-good or timestamp-authority)", d.Policy))
-	}
-	return m, nil
-}
-
-// EmbeddedTrustMaterial returns the trust document compiled into this binary.
-func EmbeddedTrustMaterial() (*TrustMaterial, error) {
-	return ParseTrustMaterial(embeddedTrustMaterial)
-}
-
-// Check fails closed when the document is stale at now. It reads the injected
-// clock only to judge the document's age; signature times come from the
-// bundle's observer timestamps, never from the wall clock.
-func (m *TrustMaterial) Check(now time.Time) error {
-	if now.After(m.Horizon) {
-		return &TrustMaterialError{Pinned: m.Pinned, Horizon: m.Horizon, Reason: fmt.Sprintf("the pinned verifier trust material (pinned %s) passed its horizon %s", m.Pinned.Format("2006-01-02"), m.Horizon.Format("2006-01-02"))}
-	}
-	return nil
-}
-
-// verifierOptions encodes the declared policy with fixed thresholds: Public
-// Good requires one transparency log inclusion, one observer timestamp and
-// one signed certificate timestamp; the timestamp-authority policy requires
-// one RFC 3161 signed timestamp. Signature time always comes from an
-// observer, never WithCurrentTime().
-func (m *TrustMaterial) verifierOptions() []verify.VerifierOption {
-	switch m.Policy {
-	case PolicyPublicGood:
-		return []verify.VerifierOption{verify.WithTransparencyLog(1), verify.WithObserverTimestamps(1), verify.WithSignedCertificateTimestamps(1)}
-	default:
-		return []verify.VerifierOption{verify.WithSignedTimestamps(1)}
-	}
-}
-
-// keyGap explains a failed verification that is a trust-material problem
-// rather than a bad bundle: the bundle's transparency log entry names a log
-// the pinned root does not carry (an unavailable key), or names a pinned log
-// whose key validity does not cover the entry's integrated time (an expired
-// key), or the signing certificate was issued outside every pinned
-// certificate authority's validity window. It returns nil when the pinned
-// material does cover the bundle's evidence, leaving the failure to the
-// verification stage.
-func (m *TrustMaterial) keyGap(b *bundle.Bundle) error {
-	fail := func(reason string) error {
-		return &TrustMaterialError{Pinned: m.Pinned, Horizon: m.Horizon, Reason: reason}
-	}
-	if m.Policy == PolicyPublicGood {
-		entries, err := b.TlogEntries()
-		if err == nil && len(entries) > 0 {
-			logs := m.root.RekorLogs()
-			covered := false
-			for _, entry := range entries {
-				id := hex.EncodeToString([]byte(entry.LogKeyID()))
-				log, ok := logs[id]
-				if !ok {
-					continue
-				}
-				at := entry.IntegratedTime()
-				if (!log.ValidityPeriodStart.IsZero() && at.Before(log.ValidityPeriodStart)) || (!log.ValidityPeriodEnd.IsZero() && at.After(log.ValidityPeriodEnd)) {
-					return fail(fmt.Sprintf("the pinned transparency log key %s was not valid at the bundle's integrated time %s (pinned validity %s to %s)", id, at.UTC().Format(time.RFC3339), log.ValidityPeriodStart.UTC().Format(time.RFC3339), log.ValidityPeriodEnd.UTC().Format(time.RFC3339)))
-				}
-				covered = true
-			}
-			if !covered {
-				return fail(fmt.Sprintf("the bundle's transparency log %s is not in the pinned trust material (unavailable key)", hex.EncodeToString([]byte(entries[0].LogKeyID()))))
-			}
-		}
-	}
-	content, err := b.VerificationContent()
-	if err != nil {
-		return nil
-	}
-	leaf := content.Certificate()
-	if leaf == nil {
-		return nil
-	}
-	issuedWithin := false
-	for _, authority := range m.root.FulcioCertificateAuthorities() {
-		fca, ok := authority.(*root.FulcioCertificateAuthority)
-		if !ok {
-			return nil
-		}
-		if (fca.ValidityPeriodStart.IsZero() || !leaf.NotBefore.Before(fca.ValidityPeriodStart)) && (fca.ValidityPeriodEnd.IsZero() || !leaf.NotBefore.After(fca.ValidityPeriodEnd)) {
-			issuedWithin = true
-		}
-	}
-	if !issuedWithin {
-		return fail(fmt.Sprintf("no pinned certificate authority was valid when the signing certificate was issued (%s); the trust material predates or postdates this signature", leaf.NotBefore.UTC().Format(time.RFC3339)))
-	}
-	return nil
-}
-
-// TrustMaterialError is the named trust-material diagnostic: the pinned
-// verifier policy is stale or cannot establish validity. Its instruction is
-// fixed, because there is no deploy-time refresh (plan: no silent weakening).
-type TrustMaterialError struct {
-	Pinned  time.Time
-	Horizon time.Time
-	Reason  string
-}
-
-func (e *TrustMaterialError) Error() string {
-	return fmt.Sprintf("verifier trust material: %s; attestation verification fails closed. Obtain a supported Patronus release carrying current trust material", e.Reason)
-}
-
-// AttestationError is a declared attestation that did not verify, with the
-// stage it failed at. It unwraps the verifier's error.
+// AttestationError is a declared attestation whose verification was not
+// established, with the stage it failed at and, when gh ran, the run whose
+// output is the diagnostic. It unwraps the underlying failure.
 type AttestationError struct {
 	Stage string
+	Run   *GhRun
 	Err   error
 }
 
 func (e *AttestationError) Error() string {
-	return fmt.Sprintf("attestation %s: %v", e.Stage, e.Err)
+	msg := fmt.Sprintf("attestation %s: %v", e.Stage, e.Err)
+	if e.Run == nil {
+		return msg
+	}
+	msg += fmt.Sprintf(" (gh exit %d", e.Run.ExitCode)
+	switch {
+	case strings.TrimSpace(e.Run.Stderr) != "":
+		msg += "; stderr: " + strings.TrimSpace(e.Run.Stderr)
+	case strings.TrimSpace(e.Run.Stdout) != "":
+		msg += "; stdout: " + strings.TrimSpace(e.Run.Stdout)
+	}
+	return msg + ")"
 }
 
 // Unwrap exposes the underlying failure.
 func (e *AttestationError) Unwrap() error { return e.Err }
 
-// AttestationResult is the verified binding: the signing identity the
-// certificate asserted and the observer timestamps the signature was placed at.
-type AttestationResult struct {
-	SubjectAlternativeName string
-	Issuer                 string
-	SourceRepository       string
-	Timestamps             []time.Time
-}
-
-// AttestationVerifier verifies pinned attestation bundles against pinned trust
-// material. Now is the clock used only for the trust-material horizon; nil
-// means time.Now.
-type AttestationVerifier struct {
-	Trust *TrustMaterial
-	Now   func() time.Time
-}
-
-// AttestationChecker is the seam the placed obtainer calls; the real
-// implementation is AttestationVerifier and tests use locally signed bundles
-// through it.
+// AttestationChecker is the seam the placed obtainer and the authoring
+// resolver call. GhAttestationChecker is the production implementation;
+// tests stand gh in with a recording process double on PATH, or inject an
+// in-process double here.
 type AttestationChecker interface {
-	Verify(bundleBytes []byte, artifactSHA256 string, locator pins.Attestation) (*AttestationResult, error)
+	// Available reports whether the verifying tool can be invoked on this
+	// host. False with a required attestation blocks; with an optional one it
+	// means digest-only placement, recorded as such.
+	Available() bool
+	// Verify establishes the attestation over staged inputs. Any error means
+	// verification was not established; nothing is decoded or placed then.
+	Verify(ctx context.Context, in AttestationInput) (*AttestationResult, error)
 }
 
-var _ AttestationChecker = (*AttestationVerifier)(nil)
+const (
+	stagedPayloadName = "payload"
+	stagedBundleName  = "bundle.sigstore.json"
+)
 
-var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
-
-// supportedBundleFormats are the Sigstore bundle media types this verifier
-// reads as attestation carriers. Every one wraps a DSSE envelope with an
-// in-toto statement when used for attestations; the content check below
-// enforces that shape, since the same media types also carry bare message
-// signatures.
-var supportedBundleFormats = map[string]bool{
-	"application/vnd.dev.sigstore.bundle+json;version=0.1": true,
-	"application/vnd.dev.sigstore.bundle+json;version=0.2": true,
-	"application/vnd.dev.sigstore.bundle+json;version=0.3": true,
-	"application/vnd.dev.sigstore.bundle.v0.3+json":        true,
-}
-
-// checkBundleShape requires the bundle to declare a supported format equal to
-// the pinned one and to carry a DSSE envelope (an in-toto statement), never a
-// bare message signature: a valid artifact signature from the right identity is
-// not a publisher attestation (IM-18).
-func checkBundleShape(bundleBytes []byte, locator pins.Attestation) error {
-	var header struct {
-		MediaType string `json:"mediaType"`
+// PrepareAttestationInput writes the digest-verified payload and the pinned bundle
+// into dir, a temporary directory the caller created for the run and removes
+// afterwards (never an installation destination), and returns the checker's
+// input. The bundle is checked against the locator's digest here, before
+// anything can hand it to gh; a payload that does not hash to pinned is a
+// programming error reported the same way.
+func PrepareAttestationInput(dir string, payload []byte, pinned string, bundle []byte, locator pins.Attestation) (AttestationInput, error) {
+	if got := pins.Sum(payload); got != pinned {
+		return AttestationInput{}, &AttestationError{Stage: StageBundleDigest, Err: fmt.Errorf("payload hashes to %s, pinned %s; only digest-verified bytes are staged", got, pinned)}
 	}
-	if err := json.Unmarshal(bundleBytes, &header); err != nil {
-		return fmt.Errorf("bundle is not JSON: %w", err)
+	in := AttestationInput{Payload: filepath.Join(dir, stagedPayloadName), SHA256: pinned, Locator: locator}
+	if err := os.WriteFile(in.Payload, payload, 0o600); err != nil {
+		return AttestationInput{}, &AttestationError{Stage: StageGhRun, Err: fmt.Errorf("stage payload: %w", err)}
 	}
-	if !supportedBundleFormats[locator.Format] {
-		return fmt.Errorf("pinned bundle format %q is not a supported Sigstore DSSE bundle format", locator.Format)
-	}
-	if header.MediaType != locator.Format {
-		return fmt.Errorf("bundle declares media type %q, pinned format is %q", header.MediaType, locator.Format)
-	}
-	return nil
-}
-
-// statementCoversDigest requires the verified in-toto statement to name the
-// pinned artifact digest among its subjects. The library already binds the
-// digest to the envelope; this keeps the binding explicit at this boundary.
-func statementCoversDigest(res *verify.VerificationResult, digestHex string) error {
-	if res.Statement == nil {
-		return errors.New("bundle verified without an in-toto statement; a signature alone is not an attestation")
-	}
-	for _, subject := range res.Statement.GetSubject() {
-		if strings.EqualFold(subject.GetDigest()["sha256"], digestHex) {
-			return nil
-		}
-	}
-	return fmt.Errorf("verified statement names no subject with sha256 %s", digestHex)
-}
-
-// Verify checks, in order: trust material freshness; that bundleBytes are the
-// pinned bundle (SHA-256); that they declare the pinned, supported DSSE bundle
-// format and decode as a Sigstore bundle carrying a DSSE envelope; and that
-// the library verifies the signature, observer timestamps, certificate chain
-// and artifact digest, that the verified in-toto statement names the pinned
-// digest, and that the certificate identity is the declared repository's
-// workflow signed through GitHub Actions. Any failure returns a typed error
-// naming the stage; nothing is decoded from the artifact here.
-func (v *AttestationVerifier) Verify(bundleBytes []byte, artifactSHA256 string, locator pins.Attestation) (*AttestationResult, error) {
-	if v.Trust == nil {
-		return nil, &TrustMaterialError{Reason: "no trust material configured"}
-	}
-	now := time.Now
-	if v.Now != nil {
-		now = v.Now
-	}
-	if err := v.Trust.Check(now()); err != nil {
-		return nil, err
+	if locator.BundleURL == "" {
+		return in, nil
 	}
 	if !pins.ValidDigest(locator.BundleSHA256) {
-		return nil, &AttestationError{Stage: StageBundleDigest, Err: fmt.Errorf("pinned bundle digest %q is not sha256:<64 hex>", locator.BundleSHA256)}
+		return AttestationInput{}, &AttestationError{Stage: StageBundleDigest, Err: fmt.Errorf("pinned bundle digest %q is not sha256:<64 hex>", locator.BundleSHA256)}
 	}
-	if got := pins.Sum(bundleBytes); got != locator.BundleSHA256 {
-		return nil, &AttestationError{Stage: StageBundleDigest, Err: fmt.Errorf("bundle at %s hashes to %s, pinned %s", locator.BundleURL, got, locator.BundleSHA256)}
+	if got := pins.Sum(bundle); got != locator.BundleSHA256 {
+		return AttestationInput{}, &AttestationError{Stage: StageBundleDigest, Err: fmt.Errorf("bundle at %s hashes to %s, pinned %s", locator.BundleURL, got, locator.BundleSHA256)}
 	}
-	digestHex, ok := strings.CutPrefix(artifactSHA256, "sha256:")
-	digest, err := hex.DecodeString(digestHex)
-	if !ok || err != nil || len(digest) != 32 {
-		return nil, &AttestationError{Stage: StageVerification, Err: fmt.Errorf("artifact digest %q is not sha256:<64 hex>", artifactSHA256)}
+	in.Bundle = filepath.Join(dir, stagedBundleName)
+	if err := os.WriteFile(in.Bundle, bundle, 0o600); err != nil {
+		return AttestationInput{}, &AttestationError{Stage: StageGhRun, Err: fmt.Errorf("stage bundle: %w", err)}
 	}
-	identity, err := publisherIdentity(locator)
-	if err != nil {
-		return nil, &AttestationError{Stage: StageIdentity, Err: err}
-	}
-	if err := checkBundleShape(bundleBytes, locator); err != nil {
-		return nil, &AttestationError{Stage: StageBundleDecode, Err: err}
-	}
-	var b bundle.Bundle
-	if err := b.UnmarshalJSON(bundleBytes); err != nil {
-		return nil, &AttestationError{Stage: StageBundleDecode, Err: err}
-	}
-	if b.Bundle.GetDsseEnvelope() == nil {
-		return nil, &AttestationError{Stage: StageBundleDecode, Err: errors.New("bundle carries a message signature, not a DSSE envelope with an in-toto statement; a signature alone is not an attestation")}
-	}
-	verifier, err := verify.NewVerifier(v.Trust.root, v.Trust.verifierOptions()...)
-	if err != nil {
-		return nil, &TrustMaterialError{Pinned: v.Trust.Pinned, Horizon: v.Trust.Horizon, Reason: fmt.Sprintf("verifier cannot be configured from the pinned root: %v", err)}
-	}
-	policy := verify.NewPolicy(verify.WithArtifactDigest("sha256", digest), verify.WithCertificateIdentity(identity))
-	res, err := verifier.Verify(&b, policy)
-	if err != nil {
-		var noIdentity *verify.ErrNoMatchingCertificateIdentity
-		if errors.As(err, &noIdentity) {
-			return nil, &AttestationError{Stage: StageIdentity, Err: fmt.Errorf("signed by an identity other than %s %s: %w", locator.Repository, locator.Workflow, err)}
-		}
-		if gap := v.Trust.keyGap(&b); gap != nil {
-			return nil, gap
-		}
-		return nil, &AttestationError{Stage: StageVerification, Err: err}
-	}
-	if err := statementCoversDigest(res, digestHex); err != nil {
-		return nil, &AttestationError{Stage: StageVerification, Err: err}
-	}
-	out := &AttestationResult{}
-	if res.Signature != nil && res.Signature.Certificate != nil {
-		out.SubjectAlternativeName = res.Signature.Certificate.SubjectAlternativeName
-		out.Issuer = res.Signature.Certificate.Extensions.Issuer
-		out.SourceRepository = res.Signature.Certificate.Extensions.SourceRepositoryURI
-	}
-	for _, ts := range res.VerifiedTimestamps {
-		out.Timestamps = append(out.Timestamps, ts.Timestamp)
-	}
-	return out, nil
+	return in, nil
 }
 
-// publisherIdentity builds the certificate identity a declared repository and
-// workflow must present: the workflow SAN under that repository (any ref),
-// the GitHub Actions issuer and the source repository extension. SAN and
-// issuer criteria are both mandatory in sigstore-go v1.2.2+.
-func publisherIdentity(locator pins.Attestation) (verify.CertificateIdentity, error) {
-	if !repositoryPattern.MatchString(locator.Repository) {
-		return verify.CertificateIdentity{}, fmt.Errorf("attestation repository %q must be owner/repo", locator.Repository)
+// GhVerifyArgs is the exact argument list for one verification: the payload
+// path positional, the declared repository for --repo verbatim, the declared
+// workflow for --signer-workflow prefixed with that repository (gh's
+// [host/]<owner>/<repo>/<path> form, which binds the signing workflow to the
+// publisher repository), JSON output, and --bundle when a pinned bundle was
+// staged (offline verification against the pinned bytes). One argument per
+// value; nothing is quoted, joined or interpreted by a shell.
+func GhVerifyArgs(in AttestationInput) []string {
+	argv := []string{"gh", "attestation", "verify", in.Payload, "--repo", in.Locator.Repository, "--signer-workflow", in.Locator.Repository + "/" + in.Locator.Workflow, "--format", "json"}
+	if in.Bundle != "" {
+		argv = append(argv, "--bundle", in.Bundle)
 	}
-	if locator.Workflow == "" || strings.HasPrefix(locator.Workflow, "/") || strings.Contains(locator.Workflow, "@") {
-		return verify.CertificateIdentity{}, fmt.Errorf("attestation workflow %q must be a repository-relative workflow path", locator.Workflow)
+	return argv
+}
+
+// GhAttestationChecker verifies through the GitHub CLI on the host. LookPath
+// resolves the gh executable (nil: exec.LookPath, the same probe the planner
+// uses); Timeout bounds one run (zero: GhVerifyTimeout).
+type GhAttestationChecker struct {
+	LookPath func(string) (string, error)
+	Timeout  time.Duration
+}
+
+var _ AttestationChecker = (*GhAttestationChecker)(nil)
+
+func (c *GhAttestationChecker) path() (string, error) {
+	look := c.LookPath
+	if look == nil {
+		look = exec.LookPath
 	}
-	san, err := verify.NewSANMatcher("", "^https://github\\.com/"+regexp.QuoteMeta(locator.Repository)+"/"+regexp.QuoteMeta(locator.Workflow)+"@")
+	return look("gh")
+}
+
+// Available reports whether gh resolves on this host.
+func (c *GhAttestationChecker) Available() bool {
+	_, err := c.path()
+	return err == nil
+}
+
+// Verify runs gh attestation verify over the staged inputs: exec.CommandContext
+// with GhVerifyArgs, no shell, the inherited environment plus gh's
+// non-interactive switches, bounded time and output. A non-zero exit, or an
+// exit 0 whose stdout is not the JSON array gh documents, is "verification
+// not established"; the run is recorded on the error either way.
+func (c *GhAttestationChecker) Verify(ctx context.Context, in AttestationInput) (*AttestationResult, error) {
+	path, err := c.path()
 	if err != nil {
-		return verify.CertificateIdentity{}, err
+		return nil, &AttestationError{Stage: StageGhAbsent, Err: fmt.Errorf("gh is not available on this host: %w", err)}
 	}
-	issuer, err := verify.NewIssuerMatcher(GitHubActionsIssuer, "")
+	if in.Payload == "" || in.Locator.Repository == "" || in.Locator.Workflow == "" {
+		return nil, &AttestationError{Stage: StageGhRun, Err: errors.New("attestation input lacks the staged payload or the declared repository and workflow")}
+	}
+	timeout := c.Timeout
+	if timeout <= 0 {
+		timeout = GhVerifyTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	argv := GhVerifyArgs(in)
+	cmd := exec.CommandContext(ctx, path, argv[1:]...)
+	cmd.Env = ghEnvironment()
+	cmd.WaitDelay = 5 * time.Second
+	stdout := &boundedBuffer{limit: GhOutputLimit}
+	stderr := &boundedBuffer{limit: GhStderrLimit}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	err = cmd.Run()
+	run := GhRun{Argv: argv, ExitCode: -1, Stdout: stdout.record(), Stderr: stderr.record()}
+	var exitErr *exec.ExitError
+	switch {
+	case errors.As(err, &exitErr) && ctx.Err() == nil:
+		run.ExitCode = exitErr.ExitCode()
+		return nil, &AttestationError{Stage: StageGhVerify, Run: &run, Err: fmt.Errorf("gh attestation verify exited %d: verification not established for %s %s", run.ExitCode, in.Locator.Repository, in.Locator.Workflow)}
+	case err != nil:
+		cause := err
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			cause = fmt.Errorf("gh did not complete within %s: %w", timeout, ctxErr)
+		}
+		return nil, &AttestationError{Stage: StageGhRun, Run: &run, Err: fmt.Errorf("gh attestation verify: %w", cause)}
+	}
+	run.ExitCode = 0
+	verified, err := parseGhVerification(stdout)
 	if err != nil {
-		return verify.CertificateIdentity{}, err
+		return nil, &AttestationError{Stage: StageGhOutput, Run: &run, Err: err}
 	}
-	return verify.NewCertificateIdentity(san, issuer, certificate.Extensions{SourceRepositoryURI: "https://github.com/" + locator.Repository})
+	return &AttestationResult{Verified: verified, Run: run}, nil
+}
+
+// ghEnvironment is the inherited environment with gh's interactive features
+// off: no update notifier, no prompts, no colour in the recorded output.
+func ghEnvironment() []string {
+	return append(os.Environ(), "GH_NO_UPDATE_NOTIFIER=1", "GH_PROMPT_DISABLED=1", "NO_COLOR=1")
+}
+
+// parseGhVerification reads gh's --format json success body: a JSON array
+// with one object per verified attestation, each carrying a verificationResult
+// object. Anything else, including an empty array or output beyond the read
+// bound, is not a verification result.
+func parseGhVerification(out *boundedBuffer) (int, error) {
+	if out.truncated() {
+		return 0, fmt.Errorf("gh stdout exceeded %d bytes; output not read", out.limit)
+	}
+	var entries []struct {
+		VerificationResult json.RawMessage `json:"verificationResult"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(out.Bytes()))
+	if err := dec.Decode(&entries); err != nil {
+		return 0, fmt.Errorf("gh stdout is not the JSON array gh --format json documents: %w", err)
+	}
+	if dec.More() {
+		return 0, errors.New("gh stdout carries data after the JSON array")
+	}
+	if len(entries) == 0 {
+		return 0, errors.New("gh reported no verified attestation")
+	}
+	for i, e := range entries {
+		if len(e.VerificationResult) == 0 || e.VerificationResult[0] != '{' {
+			return 0, fmt.Errorf("gh result entry %d carries no verificationResult object", i+1)
+		}
+	}
+	return len(entries), nil
+}
+
+// boundedBuffer keeps at most limit bytes of a stream and remembers whether
+// more arrived, so a flooding process can neither exhaust memory nor pass as
+// readable.
+type boundedBuffer struct {
+	limit int
+	buf   bytes.Buffer
+	total int
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.total += len(p)
+	if room := b.limit - b.buf.Len(); room > 0 {
+		if len(p) > room {
+			p = p[:room]
+		}
+		b.buf.Write(p)
+	}
+	return len(p), nil
+}
+
+func (b *boundedBuffer) Bytes() []byte   { return b.buf.Bytes() }
+func (b *boundedBuffer) truncated() bool { return b.total > b.limit }
+
+// record is the bounded head kept on the observation, marked when cut.
+func (b *boundedBuffer) record() string {
+	data := b.buf.Bytes()
+	if len(data) > GhRecordLimit {
+		return string(data[:GhRecordLimit]) + fmt.Sprintf("... [%d bytes total]", b.total)
+	}
+	if b.truncated() {
+		return string(data) + fmt.Sprintf("... [%d bytes total]", b.total)
+	}
+	return string(data)
 }

@@ -74,6 +74,11 @@ func ImpliedNeed(origin string) string {
 	return ""
 }
 
+// AttestationTool is the GitHub CLI an attestation declaration implies
+// (IM-18, IM-22): a need when the requirement is required, a suggestion when
+// it is optional. Patronus never installs, updates or authenticates it.
+const AttestationTool = "gh"
+
 // Placement modes for placed origins (IM-11).
 const (
 	PlacementBinary = "binary"
@@ -426,11 +431,23 @@ type GithubOrigin struct {
 	Commit     string            `yaml:"commit,omitempty" json:"commit,omitempty"`   // commit the file is taken at
 
 	// Attestations is the author's declaration that the publisher ships
-	// artifact attestations (IM-18) and the identity they must bind to. Pins is
-	// the generated pin set with its integrity mark (IM-16); hand edits fail
-	// validation offline.
+	// artifact attestations (IM-18): the identity they must bind to and the
+	// requirement (required or optional, omitted meaning optional). Patronus
+	// verifies nothing in-process; the GitHub CLI (AttestationTool) does, as
+	// a host need the declaration implies. Pins is the generated pin set with
+	// its integrity mark (IM-16); hand edits fail validation offline.
 	Attestations *pins.AttestationDeclaration `yaml:"attestations,omitempty" json:"attestations,omitempty"`
 	Pins         *pins.PinSet                 `yaml:"pins,omitempty" json:"pins,omitempty"`
+}
+
+// AttestationRequirement is the effective attestation requirement of a
+// declared attestation (pins.RequirementRequired or pins.RequirementOptional,
+// an omitted value reading as optional), or "" when the origin declares none.
+func (g *GithubOrigin) AttestationRequirement() string {
+	if g == nil || g.Attestations == nil || !g.Attestations.Declared {
+		return ""
+	}
+	return g.Attestations.EffectiveRequirement()
 }
 
 // MemberFor returns the archive member to extract for a platform: the exact

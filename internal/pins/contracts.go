@@ -90,15 +90,46 @@ type Attestation struct {
 	Workflow     string `json:"workflow" yaml:"workflow"`
 }
 
+// Attestation requirements (spec section 3, IM-18): whether a declared
+// attestation gates placement when the verifying tool (the GitHub CLI) is
+// absent. An omitted requirement means optional (owner clarification
+// 2026-11-22); any other value fails validation.
+const (
+	RequirementRequired = "required" // placed only after gh verified the attestation; gh absent blocks
+	RequirementOptional = "optional" // gh absent: placed on digest verification alone, with a warning
+)
+
 // AttestationDeclaration is the package-level attestation statement. Declared
-// means the manifest requires attestation verification (IM-18). Discovered
-// means the resolver found publisher attestations; when Declared is false this
-// is the repeatable warning input.
+// means the manifest declares publisher attestations that gh verifies at
+// install (IM-18); Requirement is the closed-value gate (RequirementRequired
+// or RequirementOptional, "" meaning optional); the resolver writes the
+// effective value. Discovered means the resolver found publisher
+// attestations; when Declared is false this is the repeatable warning input.
 type AttestationDeclaration struct {
-	Declared   bool   `json:"declared" yaml:"declared"`
-	Discovered bool   `json:"discovered,omitempty" yaml:"discovered,omitempty"`
-	Repository string `json:"repository,omitempty" yaml:"repository,omitempty"`
-	Workflow   string `json:"workflow,omitempty" yaml:"workflow,omitempty"`
+	Declared    bool   `json:"declared" yaml:"declared"`
+	Discovered  bool   `json:"discovered,omitempty" yaml:"discovered,omitempty"`
+	Repository  string `json:"repository,omitempty" yaml:"repository,omitempty"`
+	Workflow    string `json:"workflow,omitempty" yaml:"workflow,omitempty"`
+	Requirement string `json:"requirement,omitempty" yaml:"requirement,omitempty"`
+}
+
+// EffectiveRequirement is the requirement readiness and placement act on:
+// the declared value, or RequirementOptional when none was given.
+func (d AttestationDeclaration) EffectiveRequirement() string {
+	if d.Requirement == "" {
+		return RequirementOptional
+	}
+	return d.Requirement
+}
+
+// ValidateRequirement rejects a requirement outside the closed set, naming
+// the value and both accepted values. An omitted requirement is accepted.
+func (d AttestationDeclaration) ValidateRequirement() error {
+	switch d.Requirement {
+	case "", RequirementRequired, RequirementOptional:
+		return nil
+	}
+	return fmt.Errorf("attestation requirement %q is not one of %s, %s (omitted means %s)", d.Requirement, RequirementRequired, RequirementOptional, RequirementOptional)
 }
 
 // ValidDigest reports whether s is "sha256:" followed by 64 lowercase hex
@@ -132,6 +163,11 @@ func (s PinSet) Validate() error {
 		return fmt.Errorf("pin set %q: no pins", s.Identity)
 	}
 	declared := s.Attestations != nil && s.Attestations.Declared
+	if s.Attestations != nil {
+		if err := s.Attestations.ValidateRequirement(); err != nil {
+			return fmt.Errorf("pin set %q: %w", s.Identity, err)
+		}
+	}
 	if declared && (s.Attestations.Repository == "" || s.Attestations.Workflow == "") {
 		return fmt.Errorf("pin set %q: a declared attestation names the publisher repository and workflow", s.Identity)
 	}
@@ -202,7 +238,7 @@ func (s PinSet) checkUTF8() error {
 		fields = append(fields, struct{ name, value string }{fmt.Sprintf("platforms[%d]", i), p})
 	}
 	if a := s.Attestations; a != nil {
-		fields = append(fields, struct{ name, value string }{"attestations.repository", a.Repository}, struct{ name, value string }{"attestations.workflow", a.Workflow})
+		fields = append(fields, struct{ name, value string }{"attestations.repository", a.Repository}, struct{ name, value string }{"attestations.workflow", a.Workflow}, struct{ name, value string }{"attestations.requirement", a.Requirement})
 	}
 	for i, p := range s.Pins {
 		prefix := fmt.Sprintf("pins[%d].", i)
