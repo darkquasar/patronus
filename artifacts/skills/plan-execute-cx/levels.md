@@ -108,7 +108,8 @@ echo "EXIT $?" > <run-dir>/c<N>.exit
      put the answer in the next kickoff's overrides; answer only within existing grants.
    - unknown worker state in the kickoff or the last message: tell the owner; do
      not relaunch.
-   - no progress note or commit for 3 hours: tell the owner; do not intervene.
+   - still running with no progress note or commit for 3 hours: tell the owner;
+     do not intervene.
    - `final.md` after exit 0: relay it to the owner and stop.
    - exit 0, the last message is `HANDOFF kickoff-<N+1> ready` and that kickoff
      says no live workers: check k < M and the disk floor, launch coordinator N+1,
