@@ -1,12 +1,14 @@
 ---
 name: plan-execute-cl
-description: Use when you have a written implementation plan to execute, serially or as parallel-ready tasks with disjoint file owners
+description: Use when you have a written implementation plan, or a ticket tracker (tk, Jira, Linear, GitHub issues) holding ordered tasks, to execute serially or as parallel-ready tasks, in one coordinator session or across successive coordinator sessions
 ---
 
 # Plan Execute
 
-Execute a written plan. The coordinator chooses the execution mode by ownership, risk and context needs.
-SDD uses fresh implementer leaves, not automatic per-task reviewers.
+Execute a written plan or an ordered ticket set. The coordinator chooses the execution
+mode by ownership, risk and context needs, and the level by the size of the work.
+SDD uses fresh implementer leaves, not automatic per-task reviewers; the cross-model
+peer review in [peer-review.md](peer-review.md) is the one standing per-task pass.
 
 **Announce at start:** "I'm using the plan-execute-cl skill to implement this plan."
 
@@ -25,23 +27,30 @@ Valid existing grants remain valid within scope. One serial integration, fresh
 composed checks and one aggregate review follow for the whole plan in both arms.
 
 ```
+  plan file | ticket tracker (tickets.md)                      [Step 1]
+  |
   plan-execute-cl
   |
   +-- parallel-ready --> ## Parallel-ready tasks
   +-- serial
       +-- hard trigger, or 2+ soft signals with 2+ implementation tasks --> sdd.md
       +-- otherwise                                                      --> solo.md
+  |
+  level: L1 one coordinator | L2 master relays coordinators (levels.md)  [Step 4]
+  peer review per milestone and task end, when available (peer-review.md)
 ```
 
 Both serial modes end with an independent whole-branch review. That is what makes two modes
 enough: there is no "solo but reviewed" gap to fill, because solo is already reviewed at
-the end.
+the end. The work source and the level wrap the arm and mode; they do not change them.
 
-## Step 1: Load the plan
+## Step 1: Load the work source
 
-Read the plan file. Review it critically and identify questions or concerns about the
-plan itself, before deciding how to run it. If you find concerns, raise them with your
-human partner before starting.
+Read the plan file, or, when the owner points at a ticket tracker instead, read
+[tickets.md](tickets.md) and derive the execution graph from the tickets; the tracker
+is then the sole progress authority. Review the source critically and identify
+questions or concerns about it before deciding how to run it. If you find concerns,
+raise them with your human partner before starting.
 
 ## Step 2: Resolve the mode
 
@@ -118,8 +127,9 @@ choose the other mode.
 
 ## Step 3: Emit the decision record
 
-State the choice, then continue. Do not stop for an answer: an unattended run would
-stall at the prompt.
+State the choice, then continue. Do not stop for an answer about the mode: an
+unattended run would stall at the prompt. The level in Step 4 is the one pre-launch
+question.
 
 ```
 Arm: serial
@@ -155,7 +165,56 @@ Proceeding. Say "run this serially" to override.
 The record names one arm, and in the serial arm one mode, for the whole plan. There
 is no per-task mode switching.
 
-## Step 4: Load the sidecar and run it
+## Step 4: Recommend the level and wait
+
+- **L1:** this session coordinates with subagent leaves. Today's default.
+- **L2:** this session becomes a thin master that launches successive coordinator
+  sessions, one at a time, each running L1 from a written kickoff file.
+
+Estimate this coordinator's context, replacing each default with numbers measured on
+this repo (prior runs, or the first task) when you have them:
+
+```
+40k base + 15k per writer step (brief, short report, inspection, progress note)
+  + 8k per peer review + 30k per review/correction cycle
+```
+
+Count writer steps, not tasks: a task whose expected worker context exceeds the
+writer target in levels.md splits into several steps. Compare the estimate with the
+handoff line in [levels.md](levels.md): the auto-compact window minus 60k, or 340k
+when the window is unknown on a 1M-context model and 140k on a 200k one.
+
+- Recommend **L1** when the estimate fits one coordinator, or the owner is present
+  and at most one manual handoff is expected.
+- Recommend **L2** when two or more handoffs are expected, or any handoff falls in an
+  unattended run, and the host passes the L2 check in levels.md. Read levels.md
+  first, so the settings you propose are concrete. Propose a handoff cap of the
+  expected handoffs plus one, and at least 4.
+- When L2 is unavailable on this host, recommend L1 with manual handoffs and say why.
+- When the current permission mode would stall an unattended run on prompts, say
+  so and name the narrower unattended options in levels.md; changing it is the
+  owner's choice.
+
+```
+Level recommendation: L2
+Size: 14 tasks, 6 of them split in two writer steps (20 steps), 1 review cycle per
+  wave over 3 waves, peer review per task end: ~550k against a 340k line, 2 handoffs
+Wall clock: ~12 h, overnight
+Why: at L1 the run stops at the first handoff with nobody to start the successor
+Settings: permission mode default (yours; prompts would stall, auto or dontAsk
+  plus an allow list avoids that), handoff cap 4, writer target 150k, 2 building
+  lanes, disk floor 20 GiB, Codex peer review per task end (available)
+Reply "L1" or "L2", with any setting change. Waiting.
+```
+
+Wait for the owner's choice. Continue without waiting only when the invocation
+already names a level, or explicitly leaves the setup or level to you ("use
+whatever setup you think best"); then record `Level: <L> (delegated)` and proceed.
+Urgency alone ("just get going", "go ahead") names neither. Delegation never
+broadens the permission mode or the peer-review granularity. At L2, write
+`kickoff-1.md` and launch per levels.md; the master does no task work.
+
+## Step 5: Load the sidecar and run it
 
 - serial `sdd` → read [sdd.md](sdd.md) and follow it.
 - serial `solo` → read [solo.md](solo.md) and follow it.
@@ -163,6 +222,10 @@ is no per-task mode switching.
   sidecar.
 
 Read one. The mode you did not choose does not enter your context.
+
+In every arm and mode, read [peer-review.md](peer-review.md) at the first milestone or
+task end, and follow the guardrails in [levels.md](levels.md) once the run is
+unattended or a writer is expected to exceed ~100k tokens.
 
 ## Parallel-ready tasks
 

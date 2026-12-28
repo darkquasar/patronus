@@ -1,6 +1,7 @@
 # Mode-routing fixtures
 
 Nine plans declare expected solo/sdd modes for model-free source walkthroughs.
+Fixtures 10-13 declare expected work-source, level and peer-review behaviour.
 Execution-mode selection does not admit automatic per-task reviewers. Weak tests
 or framework use alone do not create earlier review gates; those need a named
 changed safety/compatibility invariant or irreversible boundary.

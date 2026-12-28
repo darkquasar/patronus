@@ -3,10 +3,10 @@ family: artifact
 type: skill
 role: capability
 name: plan-execute-cl
-description: "Execute an accepted plan through one coordinator-owned choice: serially, with solo context or fresh implementer leaves chosen from concrete risk and context needs, or as parallel-ready tasks whose accepted start inputs and disjoint owned paths admit isolated leaf writers. Coordinator-only admission, one independent aggregate review and at most one batched correction; named changed boundaries may receive distinct earlier review."
-version: 3.3.0
+description: "Execute an accepted plan through one coordinator-owned choice: serially, with solo context or fresh implementer leaves chosen from concrete risk and context needs, or as parallel-ready tasks whose accepted start inputs and disjoint owned paths admit isolated leaf writers. Coordinator-only admission, one independent aggregate review and at most one batched correction; named changed boundaries may receive distinct earlier review. Input is a plan or an ordered ticket tracker; the level (L1 one coordinator, L2 a master relaying coordinator sessions) is recommended to and chosen by the owner; cross-model peer review runs per milestone and task end when available."
+version: 3.4.0
 entry: SKILL.md
-files: [solo.md, sdd.md, implementer-prompt.md, task-reviewer-prompt.md, scripts, fixtures, PROVENANCE-GUIDE.md, LICENSE-GPL-3.0]
+files: [solo.md, sdd.md, tickets.md, levels.md, peer-review.md, implementer-prompt.md, task-reviewer-prompt.md, scripts, fixtures, PROVENANCE-GUIDE.md, LICENSE-GPL-3.0]
 targets: [claude]
 requires: [requesting-code-review-cl, tdd-cl, dispatching-parallel-subagents, using-git-worktrees]
 defaults:
