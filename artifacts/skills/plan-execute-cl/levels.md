@@ -54,9 +54,8 @@ unavailable: recommend L1 with manual handoffs instead.
   handoff files, the progress authority's summary and the last lines of a
   session. It stays under ~200k tokens. At that line it writes a master kickoff
   (the active coordinator's name, its subscription state, the run directory),
-  launches its successor master with the same launch line it was started with
-  (`claude --bg -n <run>-m<k> --permission-mode <same mode>` plus the same tool
-  restrictions), and stops; the successor re-subscribes to the active coordinator. Master relays do not count as
+  launches its successor master in its own permission mode and tool restrictions
+  (`claude --bg -n <run>-m<k> --permission-mode <master's mode> ...`), and stops; the successor re-subscribes to the active coordinator. Master relays do not count as
   coordinator handoffs.
 - **Owner questions while the owner is away** wait in the master session and as
   open items in the progress authority. Work they do not block continues.
@@ -78,7 +77,7 @@ unavailable: recommend L1 with manual handoffs instead.
    subscription fires once and expires after 12 hours, and a busy coordinator can
    outlive it, so also run one background heartbeat loop: it polls
    `claude agents --json --all` every 15 minutes or more and exits when the
-   coordinator's `state` changes, a `STOP` file appears, or 6 hours pass. On every
+   coordinator's `state` changes, a `STOP` file appears, or 3 hours pass. On every
    wake, re-subscribe and restart the heartbeat. A new kickoff file alone is not a
    handoff: the coordinator may still be settling.
 4. On every wake, read `claude logs <run>-cN | tail -n 40` and the run directory,

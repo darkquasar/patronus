@@ -212,7 +212,9 @@ Wait for the owner's choice. Continue without waiting only when the invocation
 already names a level, or explicitly leaves the setup or level to you ("use
 whatever setup you think best"); then record `Level: <L> (delegated)` and proceed.
 Urgency alone ("just get going", "go ahead") names neither. Delegation never
-broadens the permission mode or the peer-review granularity. At L2, write
+broadens the permission mode or the peer-review granularity, and it does not cover
+launching L2 into a mode that would stall on prompts: then send the recommendation
+and wait for the owner's mode choice. At L2, write
 `kickoff-1.md` and launch per levels.md; the master does no task work.
 
 ## Step 5: Load the sidecar and run it
