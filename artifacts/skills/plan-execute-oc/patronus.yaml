@@ -3,10 +3,10 @@ family: artifact
 type: skill
 role: capability
 name: plan-execute-oc
-description: "OpenCode only: Approved serial or parallel-ready execution with independent review."
-version: 1.3.1
+description: "OpenCode only: Approved plan or ticket-tracker execution, serial or parallel-ready, at L1 with manual handoffs (L2 unavailable), with owner-configured cross-model peer review when available and independent review."
+version: 1.4.0
 entry: SKILL.md
-files: ["NOTICE", "LICENSE"]
+files: ["tickets.md", "levels.md", "peer-review.md", "NOTICE", "LICENSE"]
 targets: [opencode]
 defaults:
   scope: project

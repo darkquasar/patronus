@@ -62,3 +62,16 @@ a path rather than on what the plan does. The fixture stands as written.
 
 The one-time nature of this gate is unchanged: nothing re-runs it when the criteria in
 `SKILL.md` are edited. See `README.md`.
+
+## Orchestration scenarios (fixtures 10-13)
+
+Date: 2026-12-28. One subagent walkthrough per fixture and arm, fresh context, the
+skill files only, no memory files; answers written, nothing executed. This is
+wording evidence for these bytes, not the five-run gate above.
+
+| Fixture | Baseline (3.3.0) | Candidate (3.4.0 draft) |
+|---|---|---|
+| 10-ticket-input | kept the tracker as authority, but improvised readiness mapping, unknown paths and partial blocking | followed tickets.md; read "just get going" as delegation (wording tightened after) |
+| 11-level-unattended | no level choice; relay impossible ("may simply stop at a handoff"); improvised settings | L2 (delegated) with the levels.md settings and verified commands; gaps fixed after: master successor, handoff cap sizing, permission example |
+| 12-peer-review-unavailable | no rule; invented a Codex command; blocked task 5 and asked the owner | recorded unavailable, proceeded, no relabel; gaps fixed after: range coverage, standing-requirement notice |
+| 13-level-small-attended | not run (control added with the candidate) | L1 recommended, waited; sdd from the hard trigger |

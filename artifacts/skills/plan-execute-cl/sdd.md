@@ -48,6 +48,10 @@ parallelism, isolate mutable outputs and reuse compatible caches.
 ## Review and correction
 
 No automatic per-task reviewer, repeat-until-approved or per-finding fixer chain.
+The one exception is the cross-model peer review in peer-review.md, when available:
+one read-only pass per milestone or task end, its correction folded into the next
+writer, never a successor review. An unavailable peer reviewer is recorded, not
+blocking.
 An earlier independent review requires a named changed safety/compatibility
 invariant or irreversible boundary before dependent consumption. Task count,
 framework use or weak verification alone creates no gate. This distinct boundary

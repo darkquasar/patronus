@@ -1,11 +1,13 @@
 ---
 name: plan-execute-cx
-description: "Codex only: execute an approved plan serially or as parallel-ready isolated tasks, with evidence-based mode selection and independent review."
+description: "Codex only: execute an approved plan or an ordered ticket set (tk, Jira, Linear, GitHub issues) serially or as parallel-ready isolated tasks, in one coordinator or successive coordinator sessions, with evidence-based mode selection and independent review."
 ---
 
 # Execute an approved plan in Codex
 
-Read the approved spec/plan, project instructions, exact source root/base/head,
+Read the approved spec/plan, or, when the owner points at a ticket tracker instead,
+[tickets.md](tickets.md): the tracker is then the work source and sole progress
+authority. Read project instructions, exact source root/base/head,
 owned paths, acceptance criteria, applicable resource limits and prior outputs. Verify that the
 execution grant covers this stage. A worker executes its assigned task only;
 only the coordinator admits workers, selects the mode and requests reviews.
@@ -52,25 +54,69 @@ Codex workers admitted using exposed native tools with available authentication,
 read-only scope and complete output delivery. Serial lead implementation never means concurrent workers
 writing in the lead checkout. A requested isolated implementer mode needs an
 approved isolation mechanism before any implementation starts. No automatic mode,
-provider, protocol or model changes when capabilities fail.
+provider, protocol or model changes when capabilities fail (one exception below).
+
+## Recommend the level and wait
+
+The mode is recorded, not asked. **L1** (default): this session coordinates native
+subagent leaves. **L2:** a thin master, doing no task work, relays successive
+`codex exec` coordinators, one at a time, each running L1. Estimate this
+coordinator's context, measured on this repo (`turn.completed` usage of prior runs
+or the first task) when you can:
+
+```
+40k base + 15k per writer step (brief, short report, inspection, progress note)
+  + 8k per peer review + 30k per review/correction cycle
+```
+
+Count writer steps, not tasks: one numbered step per writer, more for a task
+expected to exceed the ~150k writer target. Serial lead mode has no writers: add
+each task's expected implementation context; if one task alone would pass ~100k,
+say so and offer an isolated implementer mode. Run the peer review predicate below
+once for the Settings line. The **handoff line** is the owner's number, else
+`model_auto_compact_token_limit` minus 60k, else 140k.
+
+- **L1** when the estimate fits under the line, or the owner is present and at most
+  one manual handoff is expected.
+- **L2** when two or more handoffs are expected, or any falls in an unattended run,
+  and the levels.md L2 check passes; otherwise L1 with manual handoffs, saying why.
+
+Read [levels.md](levels.md) only to recommend L2, when the owner chooses L2, before
+an unattended run, at a handoff line, or before admitting a writer expected to exceed
+~100k tokens.
+
+```
+Level recommendation: L1
+Size: 2 tasks, 2 writer steps, 2 task-end peer reviews, 1 review cycle:
+  ~116k against the 140k fallback line, no handoff
+Settings: sandbox and approvals yours, Claude peer review per task end (available)
+Reply "L1" or "L2", with any setting change. Waiting.
+```
+
+Wait for the owner's choice unless the invocation names a level or explicitly
+leaves the setup or level to you; then record `Level: <L> (delegated)`. Urgency
+("just get going", "go ahead") is not delegation. Delegation never broadens the
+sandbox, approval policy or peer-review granularity, nor launches L2 under a
+stalling policy. An owner choice of L2, after any recommendation, passes the
+levels.md L2 check and sandbox and approvals row before the first launch; if either
+fails, say so and wait. The owner may coarsen peer review (for example per wave) here.
 
 ## Parallel-ready tasks
 
 Only the parallel-ready arm reads this section. The coordinator admits every leaf.
 
-- **Readiness:** a task is ready when its `start:` inputs are accepted and its owned
-  paths are disjoint from every running writer. Wave numbers are only presentation;
-  `join:` inputs are needed only at integration or verification.
-- **Scouts:** optional read-only next-wave scouts run through
-  `{skillsDir}/dispatching-parallel-subagents/SKILL.md` on stable snapshots.
-  Re-scout only changed seams.
-- **Writers:** prepare one isolated root per writer through
-  `{skillsDir}/using-git-worktrees/SKILL.md`, then launch each ready task as a leaf
-  writer through the dispatcher. Never write concurrently in the lead checkout.
-- **Settlement and inspection:** a writer is settled only when it, its started
-  background jobs and their descendants have stopped. Before consumption, verify its
-  complete tracked and untracked capture against its prepared baseline, the required
-  input hashes, base/head, path ownership and actual check results.
+- **Readiness:** `start:` inputs accepted and owned paths disjoint from every running
+  writer. Waves are presentation; `join:` inputs matter only at integration or
+  verification.
+- **Scouts:** optional, read-only, next-wave, on stable snapshots, through
+  `{skillsDir}/dispatching-parallel-subagents/SKILL.md`; re-scout only changed seams.
+- **Writers:** one isolated root per writer through
+  `{skillsDir}/using-git-worktrees/SKILL.md`, each ready task a leaf writer through
+  the dispatcher. Never write concurrently in the lead checkout.
+- **Settlement and inspection:** settled only when the writer, its background jobs
+  and their descendants have stopped. Before consumption, verify its complete
+  tracked and untracked capture against its prepared baseline, required input
+  hashes, base/head, path ownership and actual check results.
 - **Fail closed:** input or base drift, a conflicting patch, an unexpected or unowned
   path change, or a failed or incomplete capture stops acceptance and integration of
   the affected work and keeps its root and evidence. Unaffected accepted work
@@ -79,8 +125,8 @@ Only the parallel-ready arm reads this section. The coordinator admits every lea
   fresh composed checks, then admit one aggregate review through
   `{skillsDir}/requesting-code-review-cx/SKILL.md`, with at most one batched
   correction as described below.
-- **No usable split:** return to plan-writing for a plan revision under existing
-  revision authority. Do not decompose ad hoc at execution time.
+- **No usable split:** return to plan-writing for a revision under existing
+  authority; never decompose ad hoc.
 - **CLI supervisor:** `{skillsDir}/isolated-writer-supervisor/SKILL.md` only by
   explicit user choice, never as a native fallback.
 
@@ -112,6 +158,7 @@ independent whole-change review of the exact base/head plus dirty patch hashes.
 Boundary review is required only in the selected reviewed mode at the named
 invariant/boundary's acceptance point; it does not replace the whole-change gate.
 Read complete findings before accepting delivery.
+
 Use `{skillsDir}/receiving-code-review-cx/SKILL.md` for technical correction.
 Batch accepted fixes into at most one bounded correction/disposition per review
 subject, not one fixer per finding. Fixers return evidence and stop without
@@ -124,7 +171,9 @@ owner-accepted residuals. Never silently downgrade or automatically relaunch.
 
 Missing worker primitive, authentication, output or required test stops the lane
 as blocked. Preserve partial evidence and ask the lead for a decision; do not
-invoke a CLI model or treat serial execution as failed-engine fallback.
+invoke a CLI model or treat serial execution as failed-engine fallback. The one
+exception to these rules is the named read-only Claude peer review (gate below): it
+reviews, never implements, and is not a fallback engine.
 
 Report the selected testing strategy and rationale, changed files, added tests
 (or none for focused postchecks), base/head, input/output hashes, actual commands
@@ -132,3 +181,27 @@ with exits/readable logs, applicable red/green or postcheck evidence, findings
 dispositions and residual risks. Commit, integration, publication and cleanup
 each need their own grant. Review completion never
 implies permission to merge, push, remove worktrees or discard source.
+
+### Peer review gate
+
+Each **task end** (an accepted task or ticket patch) and **milestone** (a settled
+writer step leaving a green commit inside a larger task) is one subject. Claude's
+peer review adds to the gates above. At every subject run:
+
+```
+command -v claude >/dev/null && claude auth status < /dev/null > /dev/null 2>&1 \
+  && claude --help | grep -q -- --restricted \
+  && claude --help | grep -q -- --strict-mcp-config
+```
+
+- **Exit 0:** at the first such subject read [peer-review.md](peer-review.md) and
+  follow it for each available subject.
+- **Otherwise, or on timeout, crash or sandbox denial:** record `peer review
+  unavailable: <reason>` in the progress authority and continue; never run `claude
+  auth login`, hold dependent work or relabel a same-model review. Each lane's next
+  available review starts at its last peer-reviewed base, head and patch identity,
+  advanced only after a complete review.
+  Under a standing owner requirement, tell the owner once, at the first unavailable
+  subject, without waiting; otherwise name the gap and the fix (sign in to Claude)
+  once in the final report. If the reviewer never returned, offer one catch-up
+  review of the unreviewed range before merge.

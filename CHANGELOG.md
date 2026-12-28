@@ -3,6 +3,42 @@
 All notable changes to Patronus are recorded here. This file is written for the
 person upgrading: it leads with what will behave differently on their machine.
 
+## Unreleased
+
+### Catalogue: plan-execute takes tickets, chooses a level and asks the other model
+
+- **Ticket-driven input.** `plan-execute-cl`, `-cx`, `-oc` and `-pi` run from an
+  ordered ticket tracker (tk, Jira, Linear, GitHub issues) without a written plan.
+  The tracker needs a scope, an order (dependency links or a sequence), acceptance
+  per ticket and a writable progress record; it becomes the sole progress
+  authority, with no mirrored checklist. Tickets without acceptance are asked about
+  once and stay blocked with their dependents while the rest runs. On Pi the
+  native mission state still owns runs and the tracker receives references.
+- **Execution level.** Before launch the coordinator estimates its own context
+  from the size of the work and recommends L1 (one coordinator with subagents) or
+  L2 (a thin master that launches successive coordinator sessions from kickoff
+  files), then waits for the owner unless the invocation names a level or
+  explicitly leaves the setup to it. L2 is available on Claude (`claude --bg`,
+  idle notices) and Codex (`codex exec` under tmux); OpenCode and Pi recommend L1
+  with manual handoffs. `levels.md` holds the unattended guardrails: handoff line,
+  writer budgets, one active coordinator, handoff cap, building lanes, disk floor,
+  permission mode never broader than the master's, safe stop and owner decisions.
+- **Cross-model peer review.** When the other CLI is installed and authenticated,
+  each writer milestone and task end gets one read-only review from the other
+  model (Codex for a Claude coordinator, Claude for a Codex one; a different model
+  family on OpenCode and Pi), triaged with one bounded correction folded into the
+  next writer. An unavailable reviewer is recorded and never blocks. The aggregate
+  review is unchanged.
+- **Loaded only when needed.** Each entrypoint decides an L1 run and checks reviewer
+  availability inline; `tickets.md`, `levels.md` and `peer-review.md` are read only
+  for tracker input, an L2 recommendation or choice, unattended runs, actual
+  handoff lines (and an expected handoff on OpenCode and Pi), large writers, and the
+  first available review. A small attended plan reads no new sidecar before its first task.
+- **Pi prerequisites.** `plan-execute-pi` now requires `workflow-peer-review-pi` and
+  `using-git-worktrees-pi`, and `plan-execute-parallel-pi` also requires
+  `plan-execute-pi`. `core-profile-pi` already installs them; a standalone install
+  must install them first, since a Pi update refuses an absent prerequisite.
+
 ## v2.7.0
 
 The binary adds OpenCode deployment and lifecycle support, including native agent
