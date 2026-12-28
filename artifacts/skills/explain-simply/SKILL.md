@@ -74,13 +74,15 @@ line can show order, and connected boxes can show how parts depend on one
 another. Label the detail the reader should notice. If a complex diagram
 would wrap, split it into an overview and a closer view of the relevant part.
 
-Use the first available option that can draw the diagram in the requested
-format. Choose plain ASCII if the reader requests it or their display’s
-Unicode support is uncertain. If a renderer fails or loses a meaningful
-label or connection, continue to the next option.
+For every diagram or flowchart you provide, you MUST run `mmdflux` when
+available and use its rendered output. Try the command before choosing a
+fallback. If rendering fails, correct the source and retry. Use the
+fallbacks below in order only when `mmdflux` is unavailable or cannot
+produce the requested format with the necessary labels and connections.
 
-1. Run `mmdflux` with the Mermaid source on standard input. Use
+1. Pass the Mermaid source to `mmdflux` on standard input. Use
    `--format text` for Unicode or `--format ascii` for plain ASCII.
+   Choose ASCII when requested or when Unicode support is uncertain.
 2. If `mermaid-ascii` is already installed, run `mermaid-ascii -f -` with
    the same source. Add `--ascii` for plain ASCII.
 3. Use the current app’s built-in diagram or drawing tool when available.
