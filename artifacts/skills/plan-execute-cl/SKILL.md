@@ -197,13 +197,14 @@ when the window is unknown on a 1M-context model and 140k on a 200k one.
 
 ```
 Level recommendation: L2
-Size: 14 tasks, 6 of them split in two writer steps (20 steps), 1 review cycle per
-  wave over 3 waves, peer review per task end: ~550k against a 340k line, 2 handoffs
+Size: 14 tasks, 6 of them split in two writer steps (20 steps, so 6 milestone and
+  14 task-end peer reviews), 1 review cycle per wave over 3 waves: ~590k against
+  a 340k line, so 2 coordinator sessions and 1 handoff
 Wall clock: ~12 h, overnight
-Why: at L1 the run stops at the first handoff with nobody to start the successor
-Settings: permission mode default (yours; prompts would stall, auto or dontAsk
+Why: at L1 the run stops at that handoff with nobody to start the successor
+Settings: permission mode manual (yours; prompts would stall, auto or dontAsk
   plus an allow list avoids that), handoff cap 4, writer target 150k, 2 building
-  lanes, disk floor 20 GiB, Codex peer review per task end (available)
+  lanes, disk floor 20 GiB, Codex peer review per milestone and task end (available)
 Reply "L1" or "L2", with any setting change. Waiting.
 ```
 

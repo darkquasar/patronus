@@ -11,17 +11,18 @@ the sole progress authority. No plan file is required.
 | Scope | a named project, epic, label, milestone, query or ticket list | ask once; do not guess the scope |
 | Order | dependency links (blocked-by, `tk dep`), or an explicit sequence (rank, numbered titles, parent checklist order) | unordered tickets run serially in the order the owner confirms |
 | Acceptance per task | criteria, a checklist or a field in each ticket | that ticket is **not ready** (see below) |
-| A progress record | status transitions plus comments/notes you are authorized to write | ask once for write access; until then keep progress in the handoff |
+| A progress record | status transitions plus comments/notes you are authorized to write | ask once for write access; until then the handoff file is the interim authority (below) |
 
 Owned paths, risk labels and estimates are optional. Read them when present.
 
 ## Deriving the execution graph
 
 - **Readiness:** a ticket is ready when it has acceptance and every blocker is
-  satisfied: blockers inside the selected scope must be accepted by you in this
-  run (a status change alone is not acceptance); blockers outside it count when
-  closed before the run started. A sequence-only tracker yields one ready ticket
-  at a time.
+  satisfied: a blocker inside the selected scope needs acceptance with retained
+  evidence, from this run or a recorded earlier run of the same scope (a status
+  change alone is not acceptance); a blocker outside the scope counts once
+  closed. Recheck readiness at every admission, not only at kickoff. A
+  sequence-only tracker yields one ready ticket at a time.
 - **Ownership:** use paths the ticket names. When it names none, a read-only scout
   maps the ticket text to candidate owned paths. Paths still unknown count as
   overlapping, so that ticket runs serially.
@@ -50,6 +51,10 @@ can write a plan whose tasks cite ticket IDs, and the tracker stays the authorit
   log path, review disposition), close it only after acceptance and any
   completion rule the repo or owner states (for example remote CI green).
 - Workers return text and never touch the tracker.
+- **Write access pending:** the kickoff/handoff file is the interim progress
+  authority and says so in its header, so a successor reads it before admitting
+  anything. Once access is granted, move its notes to the tracker; the handoff
+  then stops carrying status.
 - No mirrored ledger: no `plan.md` checklist copied from tickets, no todo mirror,
   no local status file. A stale plan file in the repo is not an input. Handoff
   files carry the tracker query that lists open work, not a copy of statuses.

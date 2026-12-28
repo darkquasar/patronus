@@ -31,10 +31,11 @@ unavailable: recommend L1 with manual handoffs instead.
 | Handoff cap M (L2) | 4 coordinator handoffs | the master's own successor kickoffs do not count; raising M is an owner decision |
 | Active coordinators | exactly 1 | the master launches the next only after the previous is idle or done |
 
-- **Coordinators delegate all task work.** They read short reports (about 30
-  lines; detail goes in a handoff note), `git status`/`git log`, and the tail of
-  check logs. They do not read source, plans or long logs beyond what a decision
-  needs.
+- **In writer modes (sdd, parallel-ready), coordinators delegate all task work.**
+  They read short reports (about 30 lines; detail goes in a handoff note),
+  `git status`/`git log`, and the tail of check logs, not source, plans or long
+  logs beyond what a decision needs. In solo the coordinator implements, and
+  still reads only short check output and log tails.
 - **Exit codes:** `cmd > log 2>&1; echo "EXIT $?" >> log`, then read the `EXIT`
   line. Never infer green from text; a wrapper can print success over FAIL lines.
 - **Waiters:** wait on the harness notification, a result file, a lock or a
@@ -53,8 +54,9 @@ unavailable: recommend L1 with manual handoffs instead.
   handoff files, the progress authority's summary and the last lines of a
   session. It stays under ~200k tokens. At that line it writes a master kickoff
   (the active coordinator's name, its subscription state, the run directory),
-  launches its successor master with `claude --bg`, and stops; the successor
-  re-subscribes to the active coordinator. Master relays do not count as
+  launches its successor master with the same launch line it was started with
+  (`claude --bg -n <run>-m<k> --permission-mode <same mode>` plus the same tool
+  restrictions), and stops; the successor re-subscribes to the active coordinator. Master relays do not count as
   coordinator handoffs.
 - **Owner questions while the owner is away** wait in the master session and as
   open items in the progress authority. Work they do not block continues.
@@ -72,32 +74,43 @@ unavailable: recommend L1 with manual handoffs instead.
    logs, a `STOP` file location.
 2. Write `kickoff-1.md`, then launch:
    `claude --bg -n <run>-c1 --permission-mode <mode> "Read <run-dir>/kickoff-1.md and follow it. You are coordinator 1, handoff 0 of <M>."`
-3. Subscribe: `SendMessage` to `<run>-c1` with `notify_when_idle: true`. One
-   notice per subscription, expiring after 12 hours, so re-subscribe after every
-   notice. Fallback: one background loop that polls `claude agents --json --all`
-   every 15 minutes or more and exits when the session's `state` is `done`,
-   `failed`, `stopped` or `blocked`, or a new kickoff file exists.
-4. On a notice, read `claude logs <run>-cN | tail -n 40` and the run directory,
-   then act on exactly one case:
-   - kickoff-<N+1> exists, the session is idle and its kickoff says no live
-     workers: check k < M and the disk floor, launch coordinator N+1, add a
-     progress note "coordinator N+1 launched, handoff k of M".
-   - a question for the owner: relay it verbatim; answer only within existing grants.
+3. Subscribe: `SendMessage` to `<run>-c1` with `notify_when_idle: true`. A
+   subscription fires once and expires after 12 hours, and a busy coordinator can
+   outlive it, so also run one background heartbeat loop: it polls
+   `claude agents --json --all` every 15 minutes or more and exits when the
+   coordinator's `state` changes, a `STOP` file appears, or 6 hours pass. On every
+   wake, re-subscribe and restart the heartbeat. A new kickoff file alone is not a
+   handoff: the coordinator may still be settling.
+4. On every wake, read `claude logs <run>-cN | tail -n 40` and the run directory,
+   then act on the first case that applies:
+   - a `STOP` file: run [Stopping safely](#stopping-safely).
+   - `failed`, `stopped`, or `blocked` on a permission prompt: tell the owner; do
+     not relaunch.
+   - a blocking question for the owner: relay it verbatim, answer only within
+     existing grants, and launch nothing while it is open.
    - a final report: relay it to the owner and stop.
-   - idle without a kickoff while work remains, `failed`, or `blocked` on a
-     permission prompt: tell the owner; do not relaunch.
-   - no new progress note or commit for 3 hours: tell the owner; do not intervene.
+   - idle, last reply `HANDOFF kickoff-<N+1> ready`, and that kickoff says no live
+     workers: check k < M and the disk floor, launch coordinator N+1 with the same
+     launch line, and add a progress note "coordinator N+1 launched, handoff k of M".
+   - idle without that reply while work remains: tell the owner; do not relaunch.
+   - working, but no new progress note or commit for 3 hours: tell the owner; do
+     not intervene.
+   - otherwise still working: wait for the next wake.
 5. Never send input to a finished session. One coordinator is active at a time:
    launch N+1 only after N is idle or done and reported no live workers.
 
 ## Permission mode
 
-Child coordinators run in the master's own mode or a narrower one; they inherit
-the owner's grants, never more. For unattended runs the docs recommend `auto`, or
-`dontAsk` with an allow list; `--permission-prompts none` turns would-be prompts
-into denials instead of stalls. `bypassPermissions` (`--dangerously-skip-permissions`)
-only when the owner names it and the host is a container or VM running as non-root.
-A denied action blocks that lane and becomes an owner item in the handoff.
+Child coordinators and successor masters run in the master's own mode or a
+narrower one, launched with the same `--permission-mode` and tool restrictions the
+master runs with; they inherit the owner's grants, never more. If the launch line
+cannot reproduce them, do not relay. Installed mode names: `manual` (the default),
+`acceptEdits`, `plan`, `auto`, `dontAsk`, `bypassPermissions`. A `manual` session
+stalls on its first prompt, so for unattended runs the docs recommend `auto`, or
+`dontAsk` with an allow list. `--permission-prompts none` works only with `-p`, not
+with `--bg`. `bypassPermissions` (`--dangerously-skip-permissions`) only when the
+owner names it and the host is a container or VM running as non-root. A denied
+action blocks that lane and becomes an owner item in the handoff.
 
 ## Kickoff file
 

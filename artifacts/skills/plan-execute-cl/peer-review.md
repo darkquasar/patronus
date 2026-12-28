@@ -23,8 +23,9 @@ continue with the existing gates. Do not run `codex login` and do not hold
 dependent work. Do not relabel a same-model review as a peer review. A timeout or
 crash is recorded the same way for that subject.
 
-- The next available review's range starts at the last peer-reviewed head, so
-  skipped subjects are covered when the reviewer returns.
+- Record the last peer-reviewed base, head and patch identity per lane. That
+  lane's next available review starts there, so skipped subjects are covered
+  when the reviewer returns.
 - When the owner made peer review a standing requirement, tell them once, at the
   first unavailable subject, without waiting for an answer. Otherwise name the gap
   and the fix (`codex login`) once in the final report.
