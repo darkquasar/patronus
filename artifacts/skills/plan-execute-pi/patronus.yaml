@@ -10,7 +10,7 @@ files: ["NOTICE", "fixtures/01-hard-trigger-one-task.md", "fixtures/02-one-soft-
 targets: [pi]
 defaults:
   scope: project
-requires: ["requesting-code-review-pi", "pi-subagents", "tdd-pi", "workflow-peer-review-pi"]
+requires: ["requesting-code-review-pi", "pi-subagents", "tdd-pi", "workflow-peer-review-pi", "using-git-worktrees-pi"]
 attribution:
   upstream: github.com/obra/superpowers
   license: MIT

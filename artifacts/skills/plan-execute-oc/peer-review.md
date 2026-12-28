@@ -19,18 +19,24 @@ The peer reviewer is available only when all of these hold:
 - the owner named the reviewer agent and its model, for example the installed
   `@patronus-technical-reviewer-oc` pattern configured on another provider's model;
 - that model's family differs from the coordinator's own;
-- the installed role is read-only (`edit: deny`, no subagent spawning) and its
-  permissions let it read the review root below.
+- the role cannot mutate: `edit: deny`, `bash: deny` (no shell tool), no
+  subagent spawning and no mutating MCP or other integrations, or it runs in an
+  enforced read-only environment (an OS sandbox, not permission rules). The
+  installed pattern's allowlisted Bash is cooperative, so it qualifies only in an
+  owner-configured variant that meets this rule;
+- its permissions let it read the review root below.
 
 Otherwise record one line in the progress authority: `peer review unavailable:
-<no reviewer configured | same model family | role not read-only | review root
-not readable>`. Then continue with the existing gates. Do not configure a
+<no reviewer configured | same model family | role can run a shell or mutate |
+review root not readable>`. Then continue with the existing gates. Do not configure a
 reviewer, change a model or widen a role's permissions yourself, and do not hold
 dependent work. Do not relabel a same-model review as a peer review. A timeout or
 crash is recorded the same way for that subject.
 
-- The next available review's range starts at the last peer-reviewed head, so
-  skipped subjects are covered when the reviewer returns.
+- Track, per lane, the last peer-reviewed base, head and captured patch identity,
+  and advance it only after that subject's complete review. The next available
+  review of a lane starts there, so skipped subjects are covered when the
+  reviewer returns.
 - When the owner made peer review a standing requirement, tell them once, at the
   first unavailable subject, without waiting for an answer. Otherwise name the gap
   and the fix (configure a read-only reviewer on another model family) once in

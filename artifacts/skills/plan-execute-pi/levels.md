@@ -34,12 +34,12 @@ Size: 14 tasks, 6 split in two writer steps (20 steps), 1 review cycle per wave 
   3 waves, peer review per task end: ~550k against a 340k line, 2 handoffs
 Wall clock: ~12 h, overnight
 Handoffs: native mission state + handoff file; the owner starts each successor
-Settings: handoff line 340k, writer target 150k, 2 lightweight lanes, disk floor 20 GiB,
+Settings: handoff line 340k, handoff cap 4, writer target 150k, 2 lightweight lanes, disk floor 20 GiB,
   peer review codex-exec per task end (available)
 Reply "L1" with any setting change. Waiting.
 ```
 
-Ask through `contact_supervisor need_decision` and wait for the actual reply. Continue without waiting only when the invocation already names the level, or explicitly leaves the setup or level to you ("use whatever setup you think best"); then record `Level: L1 (delegated)` and proceed. Urgency alone ("just get going", "go ahead") names neither. Delegation never broadens permissions, grants or the peer-review granularity. With handoffs expected in an unattended run, say plainly that the run pauses at the first handoff until the owner starts the successor.
+Ask through `contact_supervisor need_decision` and wait for the actual reply. Continue without waiting only when the invocation already names L1, or explicitly leaves the setup or level to you ("use whatever setup you think best"); then record `Level: L1 (delegated)` and proceed. Urgency alone ("just get going", "go ahead") names neither. Delegation never broadens permissions, grants or the peer-review granularity. With handoffs expected in an unattended run, say plainly that the run pauses at the first handoff until the owner starts the successor.
 
 ## Guardrails
 
@@ -51,9 +51,10 @@ Ask through `contact_supervisor need_decision` and wait for the actual reply. Co
 | Lanes, RAM, heavy jobs | plan-execute-parallel-pi Admission | its RAM reserve, expensive-job floor, lightweight-lane start and one expensive job under the project lock govern; no second set |
 | Disk floor | larger of 15% free or 20 GiB | check before each writer launch and before composed checks; give each lane its own build cache or serialize builds; clean only caches this run created |
 | Test runs | always under `timeout` | a hung test holding the lock stalls every lane |
+| Handoff cap M | expected handoffs plus one, at least 4 | raising M is an owner decision; at handoff k = M settle every run and return a final partial report instead of a handoff |
 | Active coordinators | exactly 1 | the successor starts only after this one settled every run |
 
-- **Coordinators delegate task work.** They read short reports (about 30 lines; detail goes in a handoff note), `git status`/`git log`, native status and the tail of check logs. They do not read source, plans or long logs beyond what a decision needs.
+- **In sdd and parallel runs (writer modes) coordinators delegate task work.** In solo (inline) mode the coordinator implements, but still reads only short check output. Delegating coordinators read short reports (about 30 lines; detail goes in a handoff note), `git status`/`git log`, native status and the tail of check logs. They do not read source, plans or long logs beyond what a decision needs.
 - **Exit codes:** `cmd > log 2>&1; echo "EXIT $?" >> log`, then read the `EXIT` line. Never infer green from text.
 - **Waiters:** await native completion notifications; bounded `bg_wait` only for runtimes without them. Never loop on `pgrep -f '<pattern>'` where the pattern matches the waiting shell's own command line.
 - **Make first steps hard.** A step the brief calls "advised" gets skipped; name it as step 1 and require it in the report.
@@ -63,17 +64,17 @@ Ask through `contact_supervisor need_decision` and wait for the actual reply. Co
 At the handoff line stop admitting, settle every run and promise, record results and references in native mission state (and reference notes in the tracker when it is the work source), write the handoff file below outside the checkout, and tell the owner how to start the successor. Do not launch it yourself. The successor reads the handoff, reconciles native state and actual source, and continues under the inherited mode record.
 
 ```
-# Handoff: <run> coordinator <N> -> <N+1>
+# Handoff: <run> coordinator <N> -> <N+1> (handoff <k> of <M>)
 Written <date> by coordinator <N>.
 Overrides (newest first): <dated lines; settings changed mid-run go here>
 ## Owner rules (binding; pass on verbatim)
 ## Authority: native mission/run IDs; tracker query for open work (if any); mode and level record
-## State: root, branch, base, head; unreviewed range since the last peer review;
+## State: root, branch, base, head; per lane, the last peer-reviewed base, head and patch identity;
    live runs: none; retained evidence paths; residual findings and dispositions
 ## Next: ordered ready items, each with why it is ready
 ## Open owner items (non-blocking unless marked)
 ## Facts and machine lessons
-## Settings: handoff line, writer target, lanes, disk floor, peer-review engine and granularity
+## Settings: handoff line, handoff cap M, writer target, lanes, disk floor, peer-review engine and granularity
 ```
 
 State is a pointer (mission IDs, head SHA, tracker query), not a second status list. A mid-run setting change is prepended to the overrides and recorded in native state, so a coordinator resuming after compaction sees it.

@@ -40,7 +40,7 @@ Reply "L1" or "L2", with any setting change. Waiting.
 |---|---|---|
 | Coordinator handoff line | `model_auto_compact_token_limit` minus 60k | when that limit is unset, the owner's number, else 140k |
 | Writer brief target | "aim under ~150k tokens" | at ~60% of target with work left: commit what is green or save a WIP patch, write the handoff note, return PARTIAL |
-| Writer nudge / stop | nudge at ~180k (`send_input`), stop at ~250k (`close_agent`) | keep the brief target well below the stop; preserve partial evidence |
+| Writer nudge / stop | nudge at ~180k (`send_input`), stop at ~250k (`close_agent`) | before admission, confirm the session exposes both tools, else bind nudge and stop to the messaging and interrupt controls it does expose; after a stop, verify the writer settled; keep the brief target well below the stop; preserve partial evidence |
 | Native threads | `agents.max_concurrent_threads_per_session` (default 6), `agents.max_depth` (default 1) | scouts, writers and review-runners share the limit; leaves cannot spawn |
 | Building lanes | 2 at most; 1 heavy job (full suite, integration build) at a time | serialize heavy jobs under one lock (`flock`); read-only reviews may run in parallel |
 | Disk floor | larger of 15% free or 20 GiB | check before each launch and before composed checks; clean only caches this run created, under the lock |
@@ -49,8 +49,10 @@ Reply "L1" or "L2", with any setting change. Waiting.
 | Handoff cap M (L2) | 4 coordinator handoffs | master relays do not count; raising M is an owner decision |
 | Active coordinators | exactly 1 | the master launches the next only after the previous process ended |
 
-- **Coordinators delegate all task work** and read short reports (about 30 lines),
-  `git status`/`git log` and check-log tails, not source or long logs.
+- **In sdd and parallel-ready runs (writer modes) coordinators delegate all task
+  work** and read short reports (about 30 lines), `git status`/`git log` and
+  check-log tails, not source or long logs. In serial lead mode the coordinator
+  implements, but still reads only short check output. The L2 master stays thin.
 - **Exit codes:** `cmd > log 2>&1; echo "EXIT $?" >> log`; read the `EXIT` line,
   never infer green from text. Wait with `wait_agent`, a result file or a lock,
   never `pgrep -f` on a pattern that matches the waiting shell itself.
@@ -81,11 +83,13 @@ Reply "L1" or "L2", with any setting change. Waiting.
 
 1. In a run directory outside the checkout (kickoffs, logs, `overrides.md`, the
    `STOP` location), write `kickoff-<N>.md` and `c<N>.sh`, then start it detached:
-   `tmux new-session -d -s <run>-c<N> "sh <run-dir>/c<N>.sh"`.
+   `tmux new-session -d -s <run>-c<N> "sh <run-dir>/c<N>.sh"`. The child writes
+   its kickoff and report in the run directory, so `--add-dir` grants exactly that
+   directory; it must lie within the owner-approved writable scope.
 
 ```
-codex exec -C <root> -s <sandbox> -c approval_policy="never" --json \
-  -o <run-dir>/c<N>-last.md \
+codex exec -C <root> -s <sandbox> --add-dir <run-dir> -c approval_policy="never" \
+  --json -o <run-dir>/c<N>-last.md \
   "Read <run-dir>/kickoff-<N>.md and follow it. You are coordinator <N>, handoff <k> of <M>." \
   < /dev/null > <run-dir>/c<N>.jsonl 2> <run-dir>/c<N>.err
 echo "EXIT $?" > <run-dir>/c<N>.exit
@@ -94,15 +98,24 @@ echo "EXIT $?" > <run-dir>/c<N>.exit
 2. Watch with one bounded poll, re-run while work remains:
    `timeout 50m sh -c 'until [ -e <run-dir>/c<N>.exit ]; do sleep 300; done'`,
    or a `notify` program on agent-turn-complete (JSON argument) that touches a marker.
-3. When `c<N>.exit` exists, read it, `c<N>-last.md`, the last `turn.completed`
-   usage in `c<N>.jsonl` and the run directory, then act on exactly one case:
-   - kickoff-<N+1> says no live workers: check k < M and the disk floor, launch
-     coordinator N+1, note "coordinator N+1 launched, handoff k of M".
-   - an owner question: relay it verbatim; put the answer in the next kickoff's
-     overrides; answer only within existing grants.
-   - `final.md`: relay it to the owner and stop.
-   - a non-zero exit, no kickoff while work remains, or no progress note or
-     commit for 3 hours: tell the owner; do not relaunch or intervene.
+3. On every wake or poll timeout, read `c<N>.exit` (if present), `c<N>-last.md`,
+   the last `turn.completed` usage in `c<N>.jsonl` and the run directory, then take
+   the first case that matches, in this order:
+   - a `STOP` file: launch nothing more; follow "Stopping safely".
+   - a non-zero exit, or no `c<N>.exit` while `tmux has-session -t <run>-c<N>`
+     fails (wrapper or session gone): tell the owner; do not relaunch.
+   - an owner question that blocks all remaining work: relay it verbatim and wait;
+     put the answer in the next kickoff's overrides; answer only within existing grants.
+   - unknown worker state in the kickoff or the last message: tell the owner; do
+     not relaunch.
+   - no progress note or commit for 3 hours: tell the owner; do not intervene.
+   - `final.md` after exit 0: relay it to the owner and stop.
+   - exit 0, the last message is `HANDOFF kickoff-<N+1> ready` and that kickoff
+     says no live workers: check k < M and the disk floor, launch coordinator N+1,
+     note "coordinator N+1 launched, handoff k of M"; relay any non-blocking owner
+     question with that note.
+   - otherwise (still running, or exited without a matching handoff): keep polling
+     if the session is alive, else tell the owner.
 
 ## Kickoff file
 
@@ -111,8 +124,9 @@ echo "EXIT $?" > <run-dir>/c<N>.exit
 Written <date> by <coordinator N-1 | master>.
 Overrides (newest first): <dated lines; mid-run changes go here and in overrides.md>
 ## Owner rules (binding; pass on verbatim)
-## Authority and records: progress authority + query for open work; level/arm/mode record; run dir
-## State: root, branch, base, head; unreviewed range since the last peer review;
+## Authority and records: progress authority + query for open work (or "interim
+   progress authority: this handoff" while tracker write access is pending); level/arm/mode record; run dir
+## State: root, branch, base, head; per lane, the last peer-reviewed base, head and patch identity;
    live workers: none; retained evidence paths; residual findings and dispositions
 ## Next: ordered ready items, each with why it is ready
 ## Open owner items (non-blocking unless marked)
@@ -120,7 +134,8 @@ Overrides (newest first): <dated lines; mid-run changes go here and in overrides
 ## Settings: sandbox, approvals, handoff line, budgets, cap M, disk floor, lanes, peer reviewer
 ```
 
-State is a pointer (head SHA, tracker query, record path), not a status list.
+State is a pointer (head SHA, tracker query, record path), not a status list,
+except while the handoff is the interim progress authority (see tickets.md).
 
 ## Stopping safely
 

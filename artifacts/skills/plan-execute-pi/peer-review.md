@@ -13,18 +13,18 @@ Run workflow-peer-review-pi's discovery for the selected engine only. Nonsecret 
 
 - `available` runs the review below; `unverified` auth launches only under an explicit scoped `allowUnverified` grant.
 - Otherwise record in native state `peer review unavailable: <engine>: <missing | version unsupported | auth status exit N>` and continue with the existing gates; do not log in, install or hold dependent work. Timeouts, failed launches and blocked requests count the same, with no retry on another engine.
-- The next available review's range starts at the last peer-reviewed head, covering skipped subjects.
+- Track, per lane, the last peer-reviewed base, head and captured patch identity in native state, advanced only after that subject's complete review. The next available review of a lane starts there, covering skipped subjects.
 - If the owner made peer review a standing requirement, say so once at the first unavailable subject, without waiting; otherwise name the gap and fix once in the final report. If it never returned, offer one catch-up review of the unreviewed range before merge.
 
 ## Run it
 
 1. Under the worktree grant (using-git-worktrees-pi), make a protected checkout at the exact head: `git worktree add --detach <review-root> <head>`, then `chmod -R a-w <review-root>`. Apply an uncommitted captured patch before `chmod` and record its hash. Record `git -C <review-root> status --porcelain` and HEAD before and after; any change voids the review.
-2. Build the request per workflow-peer-review-pi, with `cwd` the review root (also in `sourceRoots`) and:
+2. Build the request per workflow-peer-review-pi, with `cwd` the review root (also in `sourceRoots`) and the engine saved in the level record, the same value used for discovery:
 
 ```
 "reviewSelection": {
   "riskRationale": "<subject>",
-  "reviewers": [{ "key": "peer", "engine": "codex-exec", "purpose": "<subject>",
+  "reviewers": [{ "key": "peer", "engine": "<engine from the level record>", "purpose": "<subject>",
     "independence": "<engine> family differs from coordinator",
     "policy": { "mode": "read-only" } }],
   "disposition": "parent",

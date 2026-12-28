@@ -64,8 +64,10 @@ Reply "L1", with any setting change. Waiting.
 | Handoff cap M | 4 coordinator handoffs | raising M is an owner decision |
 | Active coordinators | exactly 1 | the owner starts the next only after the previous one stopped |
 
-- **Coordinators delegate all task work.** They read short reports (about 30
-  lines), `git status`/`git log` and the tail of check logs, not source or long logs.
+- **In sdd and parallel-ready runs (writer modes) coordinators delegate all task
+  work.** They read short reports (about 30 lines), `git status`/`git log` and the
+  tail of check logs, not source or long logs. In serial lead mode the coordinator
+  implements, but still reads only short check output.
 - **Exit codes:** `cmd > log 2>&1; echo "EXIT $?" >> log`, then read the `EXIT`
   line. Never infer green from text.
 - **Waiters:** wait on the subagent result, a result file or a lock. Never loop on
@@ -87,8 +89,9 @@ Reply "L1", with any setting change. Waiting.
 Written <date> by coordinator <N-1>.
 Overrides (newest first): <dated lines; settings changed mid-run go here>
 ## Owner rules (binding; pass on verbatim)
-## Authority and records: progress authority + query for open work; level/arm/mode record; run dir
-## State: root, branch, base, head; unreviewed range since the last peer review;
+## Authority and records: progress authority + query for open work (or "interim
+   progress authority: this handoff" while tracker write access is pending); level/arm/mode record; run dir
+## State: root, branch, base, head; per lane, the last peer-reviewed base, head and patch identity;
    live workers: none; retained evidence paths; residual findings and dispositions
 ## Next: ordered ready items, each with why it is ready
 ## Open owner items (non-blocking unless marked)
@@ -98,7 +101,7 @@ Overrides (newest first): <dated lines; settings changed mid-run go here>
 ```
 
 State is a pointer (head SHA, tracker query, record path), not a second status
-list. A mid-run setting change from the owner is prepended to the active kickoff's
+list, except while the handoff is the interim progress authority (see tickets.md). A mid-run setting change from the owner is prepended to the active kickoff's
 overrides, so a coordinator resuming after compaction sees it.
 
 ## Stopping safely

@@ -9,11 +9,11 @@ Read this when the owner points at a ticket tracker (tk, Jira, Linear, GitHub is
 | Scope | a named project, epic, label, milestone, query or ticket list | ask once; do not guess the scope |
 | Order | dependency links (blocked-by, `tk dep`), or an explicit sequence (rank, numbered titles, parent checklist order) | unordered tickets run serially in the order the owner confirms |
 | Acceptance per task | criteria, a checklist or a field in each ticket | the ticket is **not ready** (below) |
-| Reference writes | status transitions plus notes you are authorized to write | ask once for write access; until then references stay in native state |
+| Reference writes | reference notes you are authorized to write | ask once for write access; until then references stay in native state |
 
 ## Deriving the execution graph
 
-- **Readiness:** a ticket is ready when it has acceptance and every blocker is satisfied: blockers inside the selected scope must be accepted by you in this run (a status change is not acceptance); blockers outside it count when closed before the run started. A sequence-only tracker yields one ready ticket at a time.
+- **Readiness:** a ticket is ready when it has acceptance and every blocker is satisfied: a blocker inside the selected scope counts when it was accepted with retained evidence in native state for this run or a recorded earlier run of the same scope (a status change is not acceptance); a blocker outside it counts when closed. Recheck readiness at every admission, not only at kickoff. A sequence-only tracker yields one ready ticket at a time.
 - **Ownership:** use paths the ticket names. Otherwise a read-only scout maps the ticket text to candidate paths; unknown paths count as overlapping, so that ticket runs serially.
 - **Mode and lanes:** blocker links are dependencies; ready tickets with disjoint owned paths are independent lanes for plan-execute-parallel-pi. Score triggers and signals from what each ticket's text and linked code **do**, citing ticket IDs in the mode record. Labels such as `security` or `migration` are leads, not triggers.
 - **Review gates:** the same rules as a plan: named changed invariants and irreversible boundaries, cross-model peer review when available ([peer-review.md](peer-review.md)), one aggregate review over the whole selected scope.
@@ -24,7 +24,7 @@ Do not invent acceptance or stop the whole run. Ask the owner once through `cont
 
 ## Tracker writes and authority
 
-- Only the coordinator writes the tracker: start a ticket when its leaf is admitted, add a reference note at acceptance (mission/run ID, head SHA, check log path, review disposition), close it only after acceptance and any completion rule the repo or owner states (for example CI green).
+- Only the coordinator writes the tracker, and only references: a note at acceptance with the mission/run ID, head SHA, check log path and review disposition. Starting or closing a ticket changes team-visible status and needs a separate explicit tracker-transition grant; with it, start a ticket when its leaf is admitted and close it only after acceptance and any completion rule the repo or owner states (for example CI green).
 - Leaves never touch the tracker or native state.
 - No mirror: no `plan.md` checklist copied from tickets, no todo mirror, no local status file, and no ticket statuses copied into native state. A stale plan file in the repo is not an input. Handoffs carry the tracker query that lists open work, not a copy of statuses.
 - On resume, reconcile native state first; ticket status never proves completion.

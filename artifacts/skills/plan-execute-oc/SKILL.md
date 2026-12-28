@@ -64,8 +64,9 @@ The mode is recorded, not asked; the level waits for the owner. Read [levels.md]
 estimate this coordinator's context and recommend **L1** (this session coordinates
 native subagent leaves, with manual handoffs when the work outgrows it); L2 is
 unavailable on this host. Use the recommendation record shown there. Continue
-without waiting only when the invocation already names a level, or explicitly
-leaves the setup or level to you; then record `Level: L1 (delegated)`. Urgency
+without waiting only when the invocation already names L1, or explicitly leaves
+the setup or level to you; then record `Level: L1 (delegated)`. An explicit
+request for L2: explain why it is unavailable and wait for the owner's choice. Urgency
 alone ("just get going", "go ahead") names neither. Delegation never broadens
 permissions or the peer-review granularity. Follow the levels.md guardrails once
 the run is unattended or a writer is expected to exceed ~100k tokens.
