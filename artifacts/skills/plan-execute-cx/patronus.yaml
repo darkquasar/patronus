@@ -3,10 +3,10 @@ family: artifact
 type: skill
 role: capability
 name: plan-execute-cx
-description: "Codex only: Approved serial or parallel-ready execution with independent review."
-version: 1.4.1
+description: "Codex only: Approved plan or ticket-tracker execution, serial or parallel-ready, at an owner-chosen level (L1 or L2 relay), with Claude cross-model peer review when available and independent review."
+version: 1.5.0
 entry: SKILL.md
-files: ["NOTICE", "LICENSE"]
+files: ["tickets.md", "levels.md", "peer-review.md", "NOTICE", "LICENSE"]
 targets: [codex]
 defaults:
   scope: project

@@ -73,7 +73,7 @@ entries:
     disposition: port-oc
     opencode_items: [plan-execute-oc]
     outcome: Partial
-    reason: "Authored-body method: reuse-cx-body-with-rename. Historical source hashes and adaptation notes retained in scripts/qualification/skill-provenance/plan-execute-oc.md. Explicit OpenCode names and installed reads; no host API substitution. Native loading, routing and effects remain pending."
+    reason: "Authored-body method: reuse-cx-body-with-rename. Historical source hashes and adaptation notes retained in scripts/qualification/skill-provenance/plan-execute-oc.md. Explicit OpenCode names and installed reads; no host API substitution. Ticket-tracker input, L1 with manual handoffs (L2 unavailable: no verified OpenCode session relay) and owner-configured cross-model peer review live in tickets.md, levels.md and peer-review.md. Native loading, routing and effects remain pending."
     evidence: runtime-pending
   - core_item: grilling-cl
     disposition: port-oc

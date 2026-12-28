@@ -1,11 +1,13 @@
 ---
 name: plan-execute-cx
-description: "Codex only: execute an approved plan serially or as parallel-ready isolated tasks, with evidence-based mode selection and independent review."
+description: "Codex only: execute an approved plan or an ordered ticket set (tk, Jira, Linear, GitHub issues) serially or as parallel-ready isolated tasks, in one coordinator or successive coordinator sessions, with evidence-based mode selection and independent review."
 ---
 
 # Execute an approved plan in Codex
 
-Read the approved spec/plan, project instructions, exact source root/base/head,
+Read the approved spec/plan, or, when the owner points at a ticket tracker instead,
+[tickets.md](tickets.md): the tracker is then the work source and sole progress
+authority. Read project instructions, exact source root/base/head,
 owned paths, acceptance criteria, applicable resource limits and prior outputs. Verify that the
 execution grant covers this stage. A worker executes its assigned task only;
 only the coordinator admits workers, selects the mode and requests reviews.
@@ -52,7 +54,22 @@ Codex workers admitted using exposed native tools with available authentication,
 read-only scope and complete output delivery. Serial lead implementation never means concurrent workers
 writing in the lead checkout. A requested isolated implementer mode needs an
 approved isolation mechanism before any implementation starts. No automatic mode,
-provider, protocol or model changes when capabilities fail.
+provider, protocol or model changes when capabilities fail. The cross-model peer
+reviewer in [peer-review.md](peer-review.md) is a named read-only review pass, not
+a fallback engine.
+
+## Recommend the level and wait
+
+The mode is recorded, not asked; the level waits for the owner. Read [levels.md](levels.md),
+estimate this coordinator's context and recommend **L1** (this session coordinates
+native subagent leaves) or **L2** (a thin master relays successive `codex exec`
+coordinator sessions, one active at a time), in the recommendation record shown
+there. Continue without waiting only when the invocation already names a level, or
+explicitly leaves the setup or level to you; then record `Level: <L> (delegated)`.
+Urgency alone ("just get going", "go ahead") names neither. Delegation never
+broadens the sandbox, approval policy or peer-review granularity. Follow the
+levels.md guardrails once the run is unattended or a writer is expected to exceed
+~100k tokens; at L2 the master does no task work.
 
 ## Parallel-ready tasks
 
@@ -111,7 +128,9 @@ claims, then `{skillsDir}/requesting-code-review-cx/SKILL.md` for one fresh
 independent whole-change review of the exact base/head plus dirty patch hashes.
 Boundary review is required only in the selected reviewed mode at the named
 invariant/boundary's acceptance point; it does not replace the whole-change gate.
-Read complete findings before accepting delivery.
+Read complete findings before accepting delivery. At each writer milestone and
+each task end, run the cross-model peer review in [peer-review.md](peer-review.md)
+when available; it adds to these gates and replaces none of them.
 Use `{skillsDir}/receiving-code-review-cx/SKILL.md` for technical correction.
 Batch accepted fixes into at most one bounded correction/disposition per review
 subject, not one fixer per finding. Fixers return evidence and stop without
@@ -124,7 +143,9 @@ owner-accepted residuals. Never silently downgrade or automatically relaunch.
 
 Missing worker primitive, authentication, output or required test stops the lane
 as blocked. Preserve partial evidence and ask the lead for a decision; do not
-invoke a CLI model or treat serial execution as failed-engine fallback.
+invoke a CLI model or treat serial execution as failed-engine fallback. The one
+exception is the named read-only Claude peer review in peer-review.md, which
+reviews, never implements, and when unavailable is recorded without blocking.
 
 Report the selected testing strategy and rationale, changed files, added tests
 (or none for focused postchecks), base/head, input/output hashes, actual commands
