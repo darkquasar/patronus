@@ -171,7 +171,10 @@ the first task) when you have them:
 ```
 
 Count writer steps, not tasks: one numbered step per writer, and a task expected to
-exceed the writer target (~150k) splits into several. The **handoff line** is the
+exceed the writer target (~150k) splits into several. In solo there are no writers:
+add each task's expected implementation context instead, and when one task alone
+would pass ~100k say so and offer sdd. Run the peer-review predicate from Step 5
+once now for the Settings line. The **handoff line** is the
 auto-compact window minus 60k (about 340k on the ~400k default for 1M-context
 models, 140k on 200k windows); the owner's number wins.
 
