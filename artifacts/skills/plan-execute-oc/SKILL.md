@@ -91,7 +91,8 @@ Reply "L1", with any setting change. Waiting.
 
 Wait for the owner's reply unless the invocation names L1 or explicitly leaves the
 setup or level to you; then record `Level: L1 (delegated)`. For an explicit L2
-request, explain why it is unavailable and wait. Urgency ("just get going", "go
+request, including a reply to the recommendation, explain why it is unavailable and
+wait. Urgency ("just get going", "go
 ahead") is not delegation. Delegation never broadens permissions or the peer-review
 granularity; when permissions would stall an unattended run, say so and wait. The
 owner may coarsen peer review (for example per wave) here.
@@ -194,7 +195,7 @@ qualifies only in an owner variant meeting this rule.
   timeout or crash>` in the progress authority and continue; never configure a reviewer, change a
   model, widen a role's permissions, hold dependent work or relabel a same-model
   review. Each lane's next available review starts at its last peer-reviewed base,
-  head and patch identity. Under a standing owner requirement, tell the owner once,
+  head and patch identity, advanced only after a complete review. Under a standing owner requirement, tell the owner once,
   at the first unavailable subject, without waiting; otherwise name the gap and the
   fix (configure a read-only reviewer on another model family) once in the final
   report. If the reviewer never returned, offer one catch-up review of the

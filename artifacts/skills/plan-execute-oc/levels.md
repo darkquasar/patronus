@@ -34,7 +34,7 @@ their count, the pause each causes and concrete settings from the table below.
 
 - Writer modes (isolated implementer, parallel-ready) delegate all task work;
   coordinators read ~30-line reports, `git status`/`log` and log tails, not source
-  or long logs. Serial lead mode implements, reading the same short output.
+  or long logs, except what a decision or required verification needs. Serial lead mode implements, reading the same short output.
 - Record `cmd > log 2>&1; echo "EXIT $?" >> log`; trust only the `EXIT` line.
 - Wait on the subagent result, a result file or a lock, never a `pgrep -f`
   pattern that matches the waiting shell.

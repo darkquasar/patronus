@@ -184,8 +184,9 @@ models, 140k on 200k windows); the owner's number wins.
   and the host passes the L2 check in levels.md. Otherwise recommend L1 with manual
   handoffs and say why.
 
-Read [levels.md](levels.md) only to recommend L2, before an unattended run, at a
-handoff line, or before admitting a writer expected to exceed ~100k tokens.
+Read [levels.md](levels.md) only to recommend L2, when the owner chooses L2, before
+an unattended run, at a handoff line, or before admitting a writer expected to exceed
+~100k tokens.
 
 ```
 Level recommendation: L1
@@ -200,7 +201,9 @@ leaves the setup or level to you ("use whatever setup you think best"): then rec
 `Level: <L> (delegated)` and proceed. Urgency ("just get going", "go ahead") is not
 delegation. Delegation never broadens the permission mode or the peer-review
 granularity, and never covers launching L2 into a mode that would stall on prompts:
-send the recommendation and wait for the mode choice. The owner may coarsen peer
+send the recommendation and wait for the mode choice. An owner choice of L2, after
+any recommendation, passes the levels.md L2 check and permission rule before the
+first launch; if either fails, say so and wait. The owner may coarsen peer
 review (for example per wave) in the level record.
 
 ## Step 5: Load the sidecar and run it
@@ -229,7 +232,8 @@ command -v codex >/dev/null && codex login status < /dev/null > /dev/null 2>&1
   unavailable: <reason>` (codex missing, login status exit N, timeout, crash) in the
   progress authority and continue with the existing gates. Never run `codex login`,
   hold dependent work, or call a same-model review a peer review. Keep each lane's
-  last peer-reviewed base, head and patch identity; its next available review
+  last peer-reviewed base, head and patch identity, advanced only after a complete
+  review; its next available review
   starts there. Under a standing owner requirement for peer review, tell the owner
   once, at the first unavailable subject, without waiting; otherwise name the gap
   and the fix (`codex login`) once in the final report. If the reviewer never

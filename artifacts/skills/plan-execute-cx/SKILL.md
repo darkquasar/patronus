@@ -81,8 +81,9 @@ once for the Settings line. The **handoff line** is the owner's number, else
 - **L2** when two or more handoffs are expected, or any falls in an unattended run,
   and the levels.md L2 check passes; otherwise L1 with manual handoffs, saying why.
 
-Read [levels.md](levels.md) only to recommend L2, before an unattended run, at a
-handoff line, or before admitting a writer expected to exceed ~100k tokens.
+Read [levels.md](levels.md) only to recommend L2, when the owner chooses L2, before
+an unattended run, at a handoff line, or before admitting a writer expected to exceed
+~100k tokens.
 
 ```
 Level recommendation: L1
@@ -96,7 +97,9 @@ Wait for the owner's choice unless the invocation names a level or explicitly
 leaves the setup or level to you; then record `Level: <L> (delegated)`. Urgency
 ("just get going", "go ahead") is not delegation. Delegation never broadens the
 sandbox, approval policy or peer-review granularity, nor launches L2 under a
-stalling policy. The owner may coarsen peer review (for example per wave) here.
+stalling policy. An owner choice of L2, after any recommendation, passes the
+levels.md L2 check and sandbox and approvals row before the first launch; if either
+fails, say so and wait. The owner may coarsen peer review (for example per wave) here.
 
 ## Parallel-ready tasks
 
@@ -196,7 +199,8 @@ command -v claude >/dev/null && claude auth status < /dev/null > /dev/null 2>&1 
 - **Otherwise, or on timeout, crash or sandbox denial:** record `peer review
   unavailable: <reason>` in the progress authority and continue; never run `claude
   auth login`, hold dependent work or relabel a same-model review. Each lane's next
-  available review starts at its last peer-reviewed base, head and patch identity.
+  available review starts at its last peer-reviewed base, head and patch identity,
+  advanced only after a complete review.
   Under a standing owner requirement, tell the owner once, at the first unavailable
   subject, without waiting; otherwise name the gap and the fix (sign in to Claude)
   once in the final report. If the reviewer never returned, offer one catch-up

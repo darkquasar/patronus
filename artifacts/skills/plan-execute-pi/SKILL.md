@@ -108,16 +108,16 @@ Before writer launch read using-git-worktrees-pi. Bind exclusive report paths; r
 
 ## Level: recommend L1 and wait
 
-The level is the one pre-launch question, not the mode. **L1:** this session coordinates leaves through pi-subagents, and native mission state carries the run across a handoff. **L2** (a relaying master) is not qualified on Pi: if asked, say so and wait; never improvise a relay. Before the first writer launch, estimate this coordinator's context, with measured numbers when known:
+The level is the one pre-launch question, not the mode. **L1:** this session coordinates leaves through pi-subagents, and native mission state carries the run across a handoff. **L2** (a relaying master) is not qualified on Pi: if asked, even in reply to the recommendation, say so and wait; never improvise a relay. Before the first writer launch, estimate this coordinator's context, with measured numbers when known:
 
 ```
 40k base + 15k per writer step (brief, short report, inspection, native-state note)
   + 8k per peer review + 30k per review/correction cycle
 ```
 
-Count writer steps, not tasks: one numbered step per writer; a task expected to exceed the writer target (~150k) splits into several. In inline solo there are no writers: add each task's expected implementation context instead, and when one task alone would pass ~100k say so and offer sdd. Run the peer-review predicate below once now for the Settings line. The **handoff line** is the owner's number; otherwise Pi's compaction point minus 60k when known, else say so and propose one. Each expected handoff (estimate over line) pauses the run until the owner starts the successor; flag it for an unattended run.
+Count writer steps, not tasks: one numbered step per writer; a task expected to exceed the writer target (~150k) splits into several. In inline solo there are no writers: add each task's expected implementation context instead, and when one task alone would pass ~100k say so and offer sdd. Run the peer-review predicate below once now for the Settings line. The **handoff line** is the owner's number; otherwise Pi's compaction point minus 60k when known, else say so and propose one. Each expected handoff (estimate over line) pauses the run until the owner starts the successor; flag it for an unattended run. When a handoff is expected, the level record names the expected count and the proposed cap M (levels.md).
 
-Read [levels.md](levels.md) only before an unattended run, at a handoff line, or before admitting a writer expected to exceed ~100k tokens.
+Read [levels.md](levels.md) only when a handoff is expected, before an unattended run, at a handoff line, or before admitting a writer expected to exceed ~100k tokens.
 
 ```
 Level recommendation: L1 (L2 is not qualified on Pi)

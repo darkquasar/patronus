@@ -5,9 +5,9 @@ availability and fallback.
 
 ## Run it
 
-A review-runner leaf runs these steps in the coordinator's sandbox, never widened;
-if that blocks it, run it detached (`nohup sh <run.sh> &`) and read its
-`EXIT` line later.
+A review-runner leaf runs these steps in the coordinator's sandbox, never widened,
+or, chosen before launch, run them detached (`nohup sh <run.sh> &`) and read the
+`EXIT` line later. A sandbox denial is unavailable (SKILL.md gate), not a retry.
 
 1. Make a protected checkout at the exact head, apart from every writer root
    (worktree grant; removal needs the cleanup grant):
@@ -35,8 +35,8 @@ cd <review-root> && timeout 30m claude -p --restricted --strict-mcp-config \
 ## Prompt shape
 
 ```
-Independent peer review, read-only: read and report, then stop. Prefer simple
-fixes; no new abstractions.
+Independent peer review, read-only. Do not edit, build or run tests; read and
+report, then stop. Prefer simple fixes; no new abstractions.
 Subject: <task/ticket id or milestone>, range <base>..<head>, commits: <one line each>
 Diff: REVIEW.diff in this checkout
 Requirements: <plan task or ticket acceptance, quoted or pointed to>

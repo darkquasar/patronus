@@ -9,7 +9,7 @@ the table's settings.
 | Setting | Default |
 |---|---|
 | Writer brief | "aim under ~150k tokens"; at ~60% with work left: commit green or save a WIP patch, write a handoff note, return PARTIAL |
-| Writer nudge / stop | ~180k (`send_input`) / ~250k (`close_agent`), or the messaging and interrupt controls the session exposes, confirmed before admission; verify settlement after a stop; keep partial evidence |
+| Writer nudge / stop | ~180k (`send_input`) / ~250k (`close_agent`), or the messaging and interrupt controls the session exposes, confirmed before admission; verify settlement after a stop; keep the brief target well below the stop; keep partial evidence |
 | Native threads | `agents.max_concurrent_threads_per_session` (default 6) shared by all leaves; `agents.max_depth` 1: leaves cannot spawn |
 | Building lanes | 2; one heavy job at a time under one `flock` lock; read-only reviews may run in parallel; tests always under `timeout` |
 | Disk floor | larger of 15% free or 20 GiB, checked before each launch and composed check; build caches per lane or serialized, cleaning only this run's under the lock |
@@ -17,7 +17,8 @@ the table's settings.
 | Handoff cap M (L2) | propose expected handoffs + 1, at least 4; the recorded level choice binds; master relays do not count |
 
 - Writer modes (isolated implementer, parallel-ready) delegate all task work; the
-  coordinator reads ~30-line reports, `git status`/`log` and log tails, not source.
+  coordinator reads ~30-line reports, `git status`/`log` and log tails, not source,
+  except what a decision or required verification needs.
   Serial lead mode implements, reading the same short output.
 - Run `cmd > log 2>&1; echo "EXIT $?" >> log`; trust only the `EXIT` line.
 - Wait with `wait_agent`, a result file or a lock, never a `pgrep -f`
@@ -41,7 +42,9 @@ it gives the owner a one-line command that starts the successor; at L2 it ends w
 
 - **Master:** no task work; reads kickoffs, the progress summary and output
   tails. Near ~200k tokens it writes a master kickoff (active coordinator,
-  run directory, poll state), launches a successor master and exits;
+  run directory, poll state), launches a successor master the same way as a
+  coordinator, told "Read <run-dir>/master-kickoff-<k>.md and resume watching
+  <run>-c<N>", and exits;
   the successor restarts one bounded poll while the coordinator is live.
 - **Coordinator N:** L1 over the next ready work, inheriting the arm/mode record;
   whoever accepts the last task runs the aggregate review. It cannot receive
@@ -68,9 +71,11 @@ echo "EXIT $?" > <run-dir>/c<N>.exit
 ```
 
 2. Watch with one bounded poll, re-run while work remains:
-   `timeout 50m sh -c 'until [ -e <run-dir>/c<N>.exit ]; do sleep 300; done'`.
-3. Each wake, read `c<N>.exit`, `c<N>-last.md`, the last `turn.completed` usage in
-   `c<N>.jsonl` and the run directory; the first matching row wins:
+   `timeout 50m sh -c 'until [ -e <run-dir>/c<N>.exit ]; do sleep 300; done'`,
+   or an optional `notify` program on agent-turn-complete (JSON argument) that
+   touches a marker; neither wake alone proves exit or handoff.
+3. Each wake or poll timeout, read `c<N>.exit`, `c<N>-last.md`, the last
+   `turn.completed` usage in `c<N>.jsonl` and the run directory; the first matching row wins:
 
 | Observation | Action |
 |---|---|

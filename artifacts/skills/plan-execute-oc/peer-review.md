@@ -21,8 +21,8 @@ gates, never replacing the whole-change review.
 ## Prompt shape
 
 ```
-Independent peer review, read-only: read and report, then stop. Prefer simple
-fixes; no new abstractions.
+Independent peer review, read-only. Do not edit, build or run tests; read and
+report, then stop. Prefer simple fixes; no new abstractions.
 Review root: <path>. Subject: <task/ticket id or milestone>, range <base>..<head>,
 commits: <one line each>
 Requirements: <plan task or ticket acceptance, quoted or pointed to>

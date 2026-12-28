@@ -9,7 +9,7 @@ and concrete settings from the table below, including the permission mode.
 | Setting | Default |
 |---|---|
 | Writer brief | "aim under ~150k tokens"; at ~60% with work left: commit green or save a WIP patch, write a handoff note, return PARTIAL |
-| Writer nudge / stop | ~180k (SendMessage) / ~250k (TaskStop); keep partial evidence |
+| Writer nudge / stop | ~180k (SendMessage) / ~250k (TaskStop); keep the brief target well below the stop; keep partial evidence |
 | Building lanes | 2; one heavy job (full suite, integration build) at a time under one `flock` lock; read-only reviews may run in parallel |
 | Disk floor | larger of 15% free or 20 GiB, checked before each launch and composed check |
 | Build caches | one per lane or serialized builds; clean only this run's, under the lock |
@@ -17,8 +17,9 @@ and concrete settings from the table below, including the permission mode.
 | Handoff cap M (L2) | propose expected handoffs + 1, at least 4; the recorded level choice binds; master relays do not count |
 
 - Writer modes delegate all task work; coordinators read ~30-line reports,
-  `git status`/`log` and log tails, not source, plans or long logs. Solo
-  implements, reading the same short output.
+  `git status`/`log` and log tails, not source, plans or long logs, except what
+  a decision or required verification needs. Solo implements, reading the same
+  short output.
 - Record `cmd > log 2>&1; echo "EXIT $?" >> log`; trust only the `EXIT` line.
 - Wait on a notification, file, lock or session state, never on a `pgrep -f`
   pattern that matches the waiting shell.
@@ -42,8 +43,9 @@ kickoff-<N+1> ready`, or at k = M writes a final report instead.
 - **Master:** a main session (only those can subscribe to idle notices), no task
   work; reads kickoffs, the progress authority's summary and session tails. Near
   ~200k tokens it writes a master kickoff (active child, run directory, watch
-  state), launches `claude --bg -n <run>-m<k> --permission-mode <own mode>` with its
-  own tool restrictions, and exits; the successor re-subscribes and restarts one
+  state), launches `claude --bg -n <run>-m<k> --permission-mode <own mode> "Read
+  <run-dir>/master-kickoff-<k>.md and resume watching <run>-cN."` with its own
+  tool restrictions, and exits; the successor re-subscribes and restarts one
   heartbeat while the child is live.
 - **Coordinator N:** L1 over the next ready work, inheriting the arm/mode record.
   Whoever accepts the last task runs the aggregate review.

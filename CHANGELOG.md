@@ -31,8 +31,9 @@ person upgrading: it leads with what will behave differently on their machine.
   review is unchanged.
 - **Loaded only when needed.** Each entrypoint decides an L1 run and checks reviewer
   availability inline; `tickets.md`, `levels.md` and `peer-review.md` are read only
-  for tracker input, L2 or unattended runs and large writers, and the first
-  available review. A small attended plan reads no new sidecar before its first task.
+  for tracker input, an L2 recommendation or choice, unattended runs, actual
+  handoff lines (and an expected handoff on OpenCode and Pi), large writers, and the
+  first available review. A small attended plan reads no new sidecar before its first task.
 - **Pi prerequisites.** `plan-execute-pi` now requires `workflow-peer-review-pi` and
   `using-git-worktrees-pi`, and `plan-execute-parallel-pi` also requires
   `plan-execute-pi`. `core-profile-pi` already installs them; a standalone install

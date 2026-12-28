@@ -1,6 +1,6 @@
 # Guardrails and the L1 handoff
 
-Read this on the SKILL.md level triggers: before an unattended run, at a handoff line, or before admitting a writer expected to exceed ~100k tokens. The estimate, handoff line, wait rule and level record stay in SKILL.md. L2 is not qualified on Pi, so every run is L1 with native handoffs.
+Read this on the SKILL.md level triggers: when a handoff is expected, before an unattended run, at a handoff line, or before admitting a writer expected to exceed ~100k tokens. The estimate, handoff line, wait rule and level record stay in SKILL.md. L2 is not qualified on Pi, so every run is L1 with native handoffs.
 
 ## Guardrails
 
@@ -16,7 +16,7 @@ Read this on the SKILL.md level triggers: before an unattended run, at a handoff
 | Handoff cap M | propose expected handoffs + 1, at least 4; the recorded level choice binds; at k = M settle every run and return a final partial report instead of a handoff |
 | Active coordinators | exactly 1; a successor starts only after this one settled every run |
 
-- Writer modes (sdd, parallel) delegate all task work; coordinators read ~30-line reports, `git status`/`log`, native status and log tails, not source, plans or long logs. Inline solo implements, reading the same short output.
+- Writer modes (sdd, parallel) delegate all task work; coordinators read ~30-line reports, `git status`/`log`, native status and log tails, not source, plans or long logs, except what a decision, required verification or the delivery barrier needs. Inline solo implements, reading the same short output.
 - Record `cmd > log 2>&1; echo "EXIT $?" >> log`; trust only the `EXIT` line.
 - Await native completion notifications; bounded `bg_wait` only for runtimes without them. Never loop on a `pgrep -f` pattern that matches the waiting shell.
 - Name a required first step as step 1 and require it in the report.
