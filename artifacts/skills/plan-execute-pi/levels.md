@@ -1,9 +1,27 @@
-# Execution level, guardrails and handoff
+# Guardrails and the L1 handoff
 
-Read this before the level recommendation, before any unattended run, and when the coordinator nears its handoff line.
+Read this on the SKILL.md level triggers: before an unattended run, at a handoff line, or before admitting a writer expected to exceed ~100k tokens. The estimate, handoff line, wait rule and level record stay in SKILL.md. L2 is not qualified on Pi, so every run is L1 with native handoffs.
 
-- **L1:** this session coordinates; leaves run through pi-subagents. Native mission/run state carries the run across a handoff: a successor coordinator session resumes from it.
-- **L2** (a thin master relaying successive coordinator sessions) is **not qualified on Pi**: there is no verified session relay. Always recommend L1. If the owner asks for L2, say it is unqualified here and wait for the reply; do not improvise a relay from background shells.
+## Guardrails
+
+| Setting | Pi default |
+|---|---|
+| Writer brief | "aim under ~150k tokens"; at ~60% with work left: commit green or save a WIP patch, write a handoff note, return PARTIAL |
+| Writer steps | one numbered step per writer; expect a fresh writer every 2-3 steps on large tasks |
+| Writer stop | the parent run `timeoutMs`; native timeout/stop keeps partial receipts and uncertain worktree ownership, and a stop never permits deletion |
+| Lanes, RAM, heavy jobs | plan-execute-parallel-pi Admission: its RAM reserve, expensive-job floor, lightweight-lane start and one expensive job under the project lock govern; no second set |
+| Disk floor | larger of 15% free or 20 GiB, checked before each writer launch and composed check |
+| Build caches | one per lane or serialized builds; clean only this run's build caches |
+| Test runs | always under `timeout`; a hung test holding the lock stalls every lane |
+| Handoff cap M | propose expected handoffs + 1, at least 4; the recorded level choice binds; at k = M settle every run and return a final partial report instead of a handoff |
+| Active coordinators | exactly 1; a successor starts only after this one settled every run |
+
+- Writer modes (sdd, parallel) delegate all task work; coordinators read ~30-line reports, `git status`/`log`, native status and log tails, not source, plans or long logs. Inline solo implements, reading the same short output.
+- Record `cmd > log 2>&1; echo "EXIT $?" >> log`; trust only the `EXIT` line.
+- Await native completion notifications; bounded `bg_wait` only for runtimes without them. Never loop on a `pgrep -f` pattern that matches the waiting shell.
+- Name a required first step as step 1 and require it in the report.
+
+## Handoff
 
 ```
   +---------------+   pi-subagents    +--------+
@@ -17,72 +35,30 @@ Read this before the level recommendation, before any unattended run, and when t
   +---------------+
 ```
 
-## Estimate and recommendation
-
-Estimate this coordinator's context, replacing each default with numbers measured on this repo (prior runs, or the first task) when you have them:
-
-```
-40k base + 15k per writer step (brief, short report, inspection, native-state note)
-  + 8k per peer review + 30k per review/correction cycle
-```
-
-Count writer steps, not tasks: a task whose expected worker context exceeds the writer target splits into several steps. The **handoff line** is the owner's number; otherwise the host's compaction point minus 60k when known; when unknown, say so and propose a number. Divide the estimate by the line to get the expected handoffs.
-
-```
-Level recommendation: L1 (L2 is not qualified on Pi)
-Size: 14 tasks, 6 split in two writer steps (20 steps), 1 review cycle per wave over
-  3 waves, peer review per task end: ~550k against a 340k line, 2 handoffs
-Wall clock: ~12 h, overnight
-Handoffs: native mission state + handoff file; the owner starts each successor
-Settings: handoff line 340k, handoff cap 4, writer target 150k, 2 lightweight lanes, disk floor 20 GiB,
-  peer review codex-exec per task end (available)
-Reply "L1" with any setting change. Waiting.
-```
-
-Ask through `contact_supervisor need_decision` and wait for the actual reply. Continue without waiting only when the invocation already names L1, or explicitly leaves the setup or level to you ("use whatever setup you think best"); then record `Level: L1 (delegated)` and proceed. Urgency alone ("just get going", "go ahead") names neither. Delegation never broadens permissions, grants or the peer-review granularity. With handoffs expected in an unattended run, say plainly that the run pauses at the first handoff until the owner starts the successor.
-
-## Guardrails
-
-| Setting | Default | Notes |
-|---|---|---|
-| Writer brief target | "aim under ~150k tokens" | at ~60% of target with work left: commit what is green or save a WIP patch, write the handoff note, return PARTIAL |
-| Writer stop | the parent run `timeoutMs` | native timeout/stop retains partial receipts and uncertain worktree ownership; never treat stop as permission to delete |
-| Writer steps | one numbered step per writer | expect a fresh writer every 2-3 steps on large tasks |
-| Lanes, RAM, heavy jobs | plan-execute-parallel-pi Admission | its RAM reserve, expensive-job floor, lightweight-lane start and one expensive job under the project lock govern; no second set |
-| Disk floor | larger of 15% free or 20 GiB | check before each writer launch and before composed checks; give each lane its own build cache or serialize builds; clean only caches this run created |
-| Test runs | always under `timeout` | a hung test holding the lock stalls every lane |
-| Handoff cap M | expected handoffs plus one, at least 4 | raising M is an owner decision; at handoff k = M settle every run and return a final partial report instead of a handoff |
-| Active coordinators | exactly 1 | the successor starts only after this one settled every run |
-
-- **In sdd and parallel runs (writer modes) coordinators delegate task work.** In solo (inline) mode the coordinator implements, but still reads only short check output. Delegating coordinators read short reports (about 30 lines; detail goes in a handoff note), `git status`/`git log`, native status and the tail of check logs. They do not read source, plans or long logs beyond what a decision needs.
-- **Exit codes:** `cmd > log 2>&1; echo "EXIT $?" >> log`, then read the `EXIT` line. Never infer green from text.
-- **Waiters:** await native completion notifications; bounded `bg_wait` only for runtimes without them. Never loop on `pgrep -f '<pattern>'` where the pattern matches the waiting shell's own command line.
-- **Make first steps hard.** A step the brief calls "advised" gets skipped; name it as step 1 and require it in the report.
-
-## Handoff
-
-At the handoff line stop admitting, settle every run and promise, record results and references in native mission state (and reference notes in the tracker when it is the work source), write the handoff file below outside the checkout, and tell the owner how to start the successor. Do not launch it yourself. The successor reads the handoff, reconciles native state and actual source, and continues under the inherited mode record.
+At its handoff line the coordinator stops admitting, settles every run and promise, records results and references in native mission state (reference notes in the tracker when it is the work source), writes the handoff file below outside the checkout, gives the owner a one-line command that starts the successor, and stops. It never launches the successor. The successor reads the handoff, reconciles native state and actual source, and continues under the inherited mode record.
 
 ```
 # Handoff: <run> coordinator <N> -> <N+1> (handoff <k> of <M>)
 Written <date> by coordinator <N>.
-Overrides (newest first): <dated lines; settings changed mid-run go here>
+Overrides (newest first): <dated mid-run setting changes>
 ## Owner rules (binding; pass on verbatim)
-## Authority: native mission/run IDs; tracker query for open work (if any); mode and level record
-## State: root, branch, base, head; per lane, the last peer-reviewed base, head and patch identity;
-   live runs: none; retained evidence paths; residual findings and dispositions
+## Authority: native mission/run IDs; tracker query for open work (if any);
+   level, mode and engine record
+## State: root, branch, base, head; per lane: last peer-reviewed base, head, patch;
+   live runs: none; evidence paths; residual findings and dispositions
 ## Next: ordered ready items, each with why it is ready
 ## Open owner items (non-blocking unless marked)
 ## Facts and machine lessons
-## Settings: handoff line, handoff cap M, writer target, lanes, disk floor, peer-review engine and granularity
+## Settings: handoff line, M, writer target, lanes, disk floor, peer-review engine
+   and granularity
 ```
 
-State is a pointer (mission IDs, head SHA, tracker query), not a second status list. A mid-run setting change is prepended to the overrides and recorded in native state, so a coordinator resuming after compaction sees it.
+State is a pointer (mission IDs, head SHA, tracker query), not a second status list. A mid-run change is prepended to the overrides and recorded in native state, so a coordinator resuming after compaction sees it.
 
-## Stopping safely
+## Stop
 
-When the owner says stop, stop admitting, settle leaves (native stop after a grace period, partial evidence kept), record native state, write a handoff marked "stopped by owner" and stop. Runs whose settlement or ownership is unknown are recorded as unknown, so the next session inspects actual source before trusting the handoff.
+On the owner's word the coordinator admits and launches nothing further, settles leaves (native stop after a grace period, partial evidence kept), records native state, writes a handoff marked "stopped by owner" and stops. Runs whose settlement or ownership is unknown are recorded as unknown; after any forced stop, reconcile actual source and worker state before trusting the handoff or resuming.
 
-## Owner decisions (never automatic)
+## Owner decisions
 
-Changing the level, permissions or grants; raising budgets or the handoff line; unresolved Critical/Major after the one correction; accepting Medium residuals; interface or invariant changes; push, PR, merge, tag or release; destructive cleanup (branches, worktrees, caches the run did not create); installs, logins and auth; a coordinator that stopped without a handoff; a stuck run.
+Level, permissions or grants; raising M, budgets or the handoff line; Critical/Major unresolved after the one correction; Medium residuals; interface or invariant changes; push, PR, merge, tag, release; destructive cleanup (branches, worktrees, caches the run did not create); installs, logins, auth; a coordinator stopped without a handoff; a stuck run.
